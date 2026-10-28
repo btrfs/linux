@@ -1463,6 +1463,7 @@ int btrfs_discard_extent(struct btrfs_fs_info *fs_info, u64 bytenr,
 				continue;
 
 			ret = do_discard_extent(stripe, &bytes);
+			discarded_bytes += bytes;
 			if (ret) {
 				/*
 				 * Keep going if discard is not supported by the
@@ -1471,8 +1472,6 @@ int btrfs_discard_extent(struct btrfs_fs_info *fs_info, u64 bytenr,
 				if (ret != -EOPNOTSUPP)
 					break;
 				ret = 0;
-			} else {
-				discarded_bytes += bytes;
 			}
 		}
 		kfree(stripes);
@@ -6783,6 +6782,7 @@ static int btrfs_trim_free_extents_throttle(struct btrfs_device *device,
 
 		ret = btrfs_issue_discard(device->bdev, start, len,
 					  &bytes);
+		*trimmed += bytes;
 		if (!ret)
 			btrfs_set_extent_bit(&device->alloc_state, start,
 					     start + bytes - 1, CHUNK_TRIMMED, NULL);
@@ -6792,7 +6792,6 @@ static int btrfs_trim_free_extents_throttle(struct btrfs_device *device,
 			break;
 
 		start += len;
-		*trimmed += bytes;
 		trim_len += len;
 		if (trim_len >= BTRFS_MAX_TRIM_LENGTH) {
 			*ret_next_pos = start;

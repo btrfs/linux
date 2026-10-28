@@ -2437,10 +2437,9 @@ static int do_trimming(struct btrfs_block_group *block_group,
 	spin_unlock(&space_info->lock);
 
 	ret = btrfs_discard_extent(fs_info, start, bytes, &trimmed, false);
-	if (!ret) {
-		*total_trimmed += trimmed;
+	*total_trimmed += trimmed;
+	if (!ret)
 		trim_state = BTRFS_TRIM_STATE_TRIMMED;
-	}
 
 	if (reserved_start < start)
 		__btrfs_add_free_space(block_group, reserved_start,
