@@ -2204,7 +2204,10 @@ static int btrfs_init_fs_context(struct fs_context *fc)
 	}
 
 #ifdef CONFIG_BTRFS_FS_POSIX_ACL
-	fc->sb_flags |= SB_POSIXACL;
+	/* A remount without acl or noacl keeps what is in use. */
+	if (fc->purpose != FS_CONTEXT_FOR_RECONFIGURE ||
+	    (fc->root->d_sb->s_flags & SB_POSIXACL))
+		fc->sb_flags |= SB_POSIXACL;
 #endif
 	fc->sb_flags |= SB_I_VERSION;
 
