@@ -115,6 +115,9 @@ void btrfs_bio_init(struct btrfs_bio *bbio, struct btrfs_inode *inode, u64 file_
 struct btrfs_bio *btrfs_bio_alloc(unsigned int nr_vecs, blk_opf_t opf,
 				  struct btrfs_inode *inode, u64 file_offset,
 				  btrfs_bio_end_io_t end_io, void *private);
+struct btrfs_bio *btrfs_bio_alloc_clone(struct bio *src, struct btrfs_inode *inode,
+					u64 file_offset, btrfs_bio_end_io_t end_io,
+					void *private);
 void btrfs_bio_end_io(struct btrfs_bio *bbio, blk_status_t status);
 
 /* Submit using blkcg_punt_bio_submit. */

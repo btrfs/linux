@@ -433,6 +433,12 @@ static u64 btrfs_dio_cow_write_len(struct btrfs_inode *inode,
 	return min(cur, end) - start;
 }
 
+static bool need_read_bounce(const struct btrfs_inode *inode)
+{
+	return !(inode->flags & BTRFS_INODE_NODATASUM) &&
+	       !test_bit(BTRFS_FS_STATE_NO_DATA_CSUMS, &inode->root->fs_info->fs_state);
+}
+
 static int btrfs_dio_iomap_begin(struct inode *inode, loff_t start,
 		loff_t length, unsigned int flags, struct iomap *iomap,
 		struct iomap *srcmap)
@@ -618,6 +624,14 @@ static int btrfs_dio_iomap_begin(struct inode *inode, loff_t start,
 	 * after we have submitted bios for all the extents in the range.
 	 */
 	if ((flags & IOMAP_NOWAIT) && len < length) {
+		btrfs_free_extent_map(em);
+		ret = -EAGAIN;
+		goto unlock_err;
+	}
+
+	/* Bounce buffer allocation can block, only needed if we really read from disk. */
+	if (!write && (flags & IOMAP_NOWAIT) && need_read_bounce(BTRFS_I(inode)) &&
+	    em->disk_bytenr != EXTENT_MAP_HOLE && !(em->flags & EXTENT_FLAG_PREALLOC)) {
 		btrfs_free_extent_map(em);
 		ret = -EAGAIN;
 		goto unlock_err;
@@ -903,12 +917,74 @@ static const struct iomap_dio_ops btrfs_dio_ops = {
 	.bio_set		= &btrfs_dio_bioset,
 };
 
+static void btrfs_bounce_end_io(struct btrfs_bio *bbio)
+{
+	struct iomap_ioend *ioend = bbio->private;
+	struct bio *orig_bio = ioend->io_bio.bi_private;
+	const int error = blk_status_to_errno(bbio->bio.bi_status);
+
+	bio_put(&bbio->bio);
+	iomap_bounce_read_end_io(ioend, orig_bio, error);
+}
+
+/*
+ * The bounce bio from iomap is not a btrfs_bio, so submit a btrfs_bio sharing
+ * the same folios for the csum verification and repair.
+ */
+static void btrfs_bounce_submit_ioend(struct iomap_ioend *ioend)
+{
+	struct btrfs_bio *bbio;
+
+	bbio = btrfs_bio_alloc_clone(&ioend->io_bio, BTRFS_I(ioend->io_inode),
+				     ioend->io_offset, btrfs_bounce_end_io, ioend);
+	btrfs_submit_bbio(bbio, 0);
+}
+
+static void btrfs_dio_read_bounce_end_io(struct bio *bio)
+{
+	struct iomap_ioend *ioend = iomap_ioend_from_bio(bio);
+	struct btrfs_inode *inode = BTRFS_I(ioend->io_inode);
+
+	if (unlikely(bio->bi_status)) {
+		btrfs_warn(inode->root->fs_info,
+		"direct IO read failed ino %llu op 0x%0x offset %#llx len %zu err no %d",
+			   btrfs_ino(inode), bio->bi_opf, ioend->io_offset,
+			   ioend->io_size, bio->bi_status);
+	}
+	btrfs_unlock_dio_extent(&inode->io_tree, ioend->io_offset,
+				ioend->io_offset + ioend->io_size - 1, NULL);
+	iomap_dio_bio_end_io(bio);
+}
+
+static void btrfs_dio_read_bounce_submit_io(const struct iomap_iter *iter, struct bio *bio,
+					    loff_t file_offset)
+{
+	struct iomap_ioend *ioend = iomap_init_ioend(iter->inode, bio, file_offset,
+						     IOMAP_IOEND_DIRECT);
+	unsigned int nofs_flag;
+
+	bio->bi_end_io = btrfs_dio_read_bounce_end_io;
+	nofs_flag = memalloc_nofs_save();
+	iomap_bounce_read(ioend, inode_to_fs_info(iter->inode)->sectorsize,
+			  btrfs_bounce_submit_ioend);
+	memalloc_nofs_restore(nofs_flag);
+}
+
+static const struct iomap_dio_ops btrfs_dio_read_bounce_ops = {
+	.submit_io		= btrfs_dio_read_bounce_submit_io,
+	.bio_set		= &iomap_ioend_bioset,
+};
+
 static ssize_t btrfs_dio_read(struct kiocb *iocb, struct iov_iter *iter,
 			      size_t done_before)
 {
 	struct btrfs_dio_data data = { 0 };
+	const struct iomap_dio_ops *dops = &btrfs_dio_ops;
 
-	return iomap_dio_rw(iocb, iter, btrfs_dio_iomap_next, &btrfs_dio_ops,
+	if (need_read_bounce(BTRFS_I(file_inode(iocb->ki_filp))))
+		dops = &btrfs_dio_read_bounce_ops;
+
+	return iomap_dio_rw(iocb, iter, btrfs_dio_iomap_next, dops,
 			    IOMAP_DIO_PARTIAL | IOMAP_DIO_FSBLOCK_ALIGNED, &data, done_before);
 }
 
