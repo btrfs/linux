@@ -2389,6 +2389,9 @@ static struct extent_buffer *find_extent_buffer_nolock(
 static void end_bbio_meta_write(struct btrfs_bio *bbio)
 {
 	struct extent_buffer *eb = bbio->private;
+	struct btrfs_fs_info *fs_info = eb->fs_info;
+	XA_STATE(xas, &fs_info->buffer_tree, eb->start >> fs_info->nodesize_bits);
+	unsigned long flags;
 
 	if (bbio->bio.bi_status != BLK_STS_OK)
 		set_btree_ioerr(eb);
@@ -2401,8 +2404,38 @@ static void end_bbio_meta_write(struct btrfs_bio *bbio)
 	for (int i = 0; i < num_extent_folios(eb); i++)
 		btrfs_meta_folio_clear_writeback(eb->folios[i], eb);
 
-	buffer_tree_clear_mark(eb, PAGECACHE_TAG_WRITEBACK);
-	clear_and_wake_up_bit(EXTENT_BUFFER_WRITEBACK, &eb->bflags);
+	/*
+	 * Clear EXTENT_BUFFER_WRITEBACK before PAGECACHE_TAG_WRITEBACK while
+	 * holding the buffer_tree lock:
+	 *
+	 * 1) btrfs_btree_wait_writeback_range() scans buffer_tree by
+	 *    PAGECACHE_TAG_WRITEBACK under RCU. Clearing the flag (with
+	 *    smp_mb__after_atomic()) before clearing the xarray mark ensures a
+	 *    waiter that misses @eb in buffer_tree always sees
+	 *    EXTENT_BUFFER_WRITEBACK already cleared.
+	 *
+	 * 2) Holding the xarray lock prevents release_extent_buffer() from
+	 *    erasing @eb and prevents lock_extent_buffer_for_io() from setting
+	 *    PAGECACHE_TAG_WRITEBACK for a new writeback before we clear the
+	 *    old mark.
+	 *
+	 * 3) Do wake_up_bit() after dropping the xarray lock to avoid extending
+	 *    the time with IRQs disabled and nesting waitqueue/scheduler locks
+	 *    inside the buffer_tree's lock. Wrap in rcu_read_lock() so that @eb
+	 *    (freed via call_rcu() in release_extent_buffer()) cannot be freed
+	 *    and reused before wake_up_bit() finishes.
+	 */
+	rcu_read_lock();
+	xas_lock_irqsave(&xas, flags);
+	xas_load(&xas);
+	clear_bit_unlock(EXTENT_BUFFER_WRITEBACK, &eb->bflags);
+	smp_mb__after_atomic();
+	xas_clear_mark(&xas, PAGECACHE_TAG_WRITEBACK);
+	xas_unlock_irqrestore(&xas, flags);
+
+	wake_up_bit(&eb->bflags, EXTENT_BUFFER_WRITEBACK);
+	rcu_read_unlock();
+
 	bio_put(&bbio->bio);
 }
 
