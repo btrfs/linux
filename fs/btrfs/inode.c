@@ -1915,6 +1915,7 @@ static int nocow_one_range(struct btrfs_inode *inode, struct folio *locked_folio
 	struct btrfs_ordered_extent *ordered = NULL;
 	const u64 len = nocow_args->file_extent.num_bytes;
 	const u64 end = file_pos + len - 1;
+	u32 clear_bits = EXTENT_LOCKED | EXTENT_DELALLOC | EXTENT_CLEAR_DATA_RESV;
 	int ret = 0;
 
 	btrfs_lock_extent(&inode->io_tree, file_pos, end, cached);
@@ -1943,11 +1944,6 @@ static int nocow_one_range(struct btrfs_inode *inode, struct folio *locked_folio
 	}
 
 	if (btrfs_is_data_reloc_root(inode->root)) {
-		/*
-		 * Errors are handled later, as we must prevent
-		 * extent_clear_unlock_delalloc() in error handler from freeing
-		 * metadata of the created ordered extent.
-		 */
 		ret = btrfs_reloc_clone_csums(ordered);
 		if (ret < 0)
 			goto error;
@@ -1955,11 +1951,24 @@ static int nocow_one_range(struct btrfs_inode *inode, struct folio *locked_folio
 
 	btrfs_put_ordered_extent(ordered);
 	extent_clear_unlock_delalloc(inode, file_pos, end, locked_folio, cached,
-				     EXTENT_LOCKED | EXTENT_DELALLOC |
-				     EXTENT_CLEAR_DATA_RESV, 0);
+				     clear_bits, 0);
 	return ret;
 
 error:
+	if (IS_ERR_OR_NULL(ordered)) {
+		/*
+		 * No ordered extent was created, so we must release the
+		 * delalloc metadata ourselves.
+		 */
+		clear_bits |= EXTENT_CLEAR_META_RESV;
+		/*
+		 * If btrfs_alloc_ordered_extent() failed, it has already freed
+		 * the qgroup data.
+		 */
+		if (!ordered)
+			btrfs_qgroup_free_data(inode, NULL, file_pos, len, NULL);
+	}
+
 	/*
 	 * Clear EXTENT_DELALLOC (decrementing outstanding_extents) and finish
 	 * folio dirty/writeback state before marking the ordered extent
@@ -1970,10 +1979,9 @@ error:
 	 * released.
 	 */
 	extent_clear_unlock_delalloc(inode, file_pos, end, locked_folio, cached,
-				     EXTENT_LOCKED | EXTENT_DELALLOC |
-				     EXTENT_CLEAR_DATA_RESV,
-				     PAGE_UNLOCK | PAGE_START_WRITEBACK |
-				     PAGE_END_WRITEBACK);
+				     clear_bits, PAGE_UNLOCK |
+				     PAGE_START_WRITEBACK | PAGE_END_WRITEBACK);
+
 	if (!IS_ERR_OR_NULL(ordered)) {
 		btrfs_finish_ordered_extent(ordered, file_pos, len, false);
 		btrfs_put_ordered_extent(ordered);
