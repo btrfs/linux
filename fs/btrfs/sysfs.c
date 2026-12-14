@@ -2280,23 +2280,27 @@ static ssize_t qgroup_mode_show(struct kobject *qgroups_kobj,
 				char *buf)
 {
 	struct btrfs_fs_info *fs_info = to_fs_info(qgroups_kobj->parent);
+	enum btrfs_qgroup_mode mode;
 	ssize_t ret = 0;
 
 	spin_lock(&fs_info->qgroup_lock);
-	ASSERT(btrfs_qgroup_enabled(fs_info));
-	switch (btrfs_qgroup_mode(fs_info)) {
+	mode = btrfs_qgroup_mode(fs_info);
+	spin_unlock(&fs_info->qgroup_lock);
+
+	switch (mode) {
 	case BTRFS_QGROUP_MODE_FULL:
 		ret = sysfs_emit(buf, "qgroup\n");
 		break;
 	case BTRFS_QGROUP_MODE_SIMPLE:
 		ret = sysfs_emit(buf, "squota\n");
 		break;
+	case BTRFS_QGROUP_MODE_DISABLED:
+		ret = sysfs_emit(buf, "disabled\n");
+		break;
 	default:
-		btrfs_warn(fs_info, "unexpected qgroup mode %d\n",
-			   btrfs_qgroup_mode(fs_info));
+		btrfs_warn(fs_info, "unexpected qgroup mode %d\n", mode);
 		break;
 	}
-	spin_unlock(&fs_info->qgroup_lock);
 
 	return ret;
 }
