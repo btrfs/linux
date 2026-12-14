@@ -4324,6 +4324,8 @@ void btrfs_drop_and_free_fs_root(struct btrfs_fs_info *fs_info,
 
 int btrfs_commit_super(struct btrfs_fs_info *fs_info)
 {
+	int ret;
+
 	mutex_lock(&fs_info->cleaner_mutex);
 	btrfs_run_delayed_iputs(fs_info);
 	mutex_unlock(&fs_info->cleaner_mutex);
@@ -4333,7 +4335,20 @@ int btrfs_commit_super(struct btrfs_fs_info *fs_info)
 	down_write(&fs_info->cleanup_work_sem);
 	up_write(&fs_info->cleanup_work_sem);
 
-	return btrfs_commit_current_transaction(fs_info->tree_root);
+	ret = btrfs_commit_current_transaction(fs_info->tree_root);
+	/*
+	 * We may have failed to commit the current transaction.
+	 * In that case we need to mark the fs as error and cleanup the
+	 * transaction.
+	 */
+	if (unlikely(ret < 0)) {
+		if (!BTRFS_FS_ERROR(fs_info))
+			btrfs_handle_fs_error(fs_info, ret,
+				"failed to commit the current transaction: %d",
+					      ret);
+		btrfs_cleanup_transaction(fs_info);
+	}
+	return ret;
 }
 
 static void warn_about_uncommitted_trans(struct btrfs_fs_info *fs_info)
@@ -4961,7 +4976,9 @@ void btrfs_cleanup_one_transaction(struct btrfs_transaction *cur_trans)
 {
 	struct btrfs_fs_info *fs_info = cur_trans->fs_info;
 	struct btrfs_device *dev, *tmp;
+	int error = BTRFS_FS_ERROR(fs_info);
 
+	WRITE_ONCE(cur_trans->aborted, error);
 	btrfs_cleanup_dirty_bgs(cur_trans, fs_info);
 	ASSERT(list_empty(&cur_trans->dirty_bgs));
 
