@@ -4980,6 +4980,8 @@ void btrfs_qgroup_destroy_extent_records(struct btrfs_transaction *trans)
 	unsigned long index;
 
 	xa_for_each(&trans->delayed_refs.dirty_extents, index, entry) {
+		btrfs_qgroup_free_refroot(trans->fs_info, entry->data_rsv_refroot,
+					  entry->data_rsv, BTRFS_QGROUP_RSV_DATA);
 		ulist_free(entry->old_roots);
 		kfree(entry);
 	}

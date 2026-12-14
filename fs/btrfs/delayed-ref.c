@@ -1372,10 +1372,10 @@ void btrfs_destroy_delayed_refs(struct btrfs_transaction *trans)
 		spin_lock(&delayed_refs->lock);
 	}
 
+	spin_unlock(&delayed_refs->lock);
+
 	if (!btrfs_is_testing(fs_info))
 		btrfs_qgroup_destroy_extent_records(trans);
-
-	spin_unlock(&delayed_refs->lock);
 }
 
 void __cold btrfs_delayed_ref_exit(void)
