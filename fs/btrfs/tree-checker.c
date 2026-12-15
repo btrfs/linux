@@ -30,6 +30,7 @@
 #include "inode-item.h"
 #include "dir-item.h"
 #include "extent-tree.h"
+#include "qgroup.h"
 
 /*
  * Error message should follow the following format:
@@ -2174,6 +2175,34 @@ static int check_qgroup_status_item(const struct extent_buffer *leaf, int slot)
 	return 0;
 }
 
+static int check_qgroup_relation_item(const struct extent_buffer *leaf,
+				      const struct btrfs_key *key, int slot)
+{
+	const u64 qg1 = key->objectid;
+	const u64 qg2 = key->offset;
+
+	if (unlikely(btrfs_item_size(leaf, slot))) {
+		generic_err(leaf, slot,
+		"invalid qgroup relation item size, has %u expect 0",
+			    btrfs_item_size(leaf, slot));
+		return -EUCLEAN;
+	}
+	/*
+	 * The relation key exist for both src->dst and dst->src.
+	 * So here we only reject level(objectid) == level(offset) case.
+	 */
+	if (unlikely(btrfs_qgroup_level(qg1) == btrfs_qgroup_level(qg2))) {
+		generic_err(leaf, slot,
+		"invalid qgroup relation levels, %hu/%llu and %hu/%llu",
+			    btrfs_qgroup_level(qg1),
+			    btrfs_qgroup_subvolid(qg1),
+			    btrfs_qgroup_level(qg2),
+			    btrfs_qgroup_subvolid(qg2));
+		return -EUCLEAN;
+	}
+	return 0;
+}
+
 static int check_remap_key(const struct extent_buffer *leaf,
 			   const struct btrfs_key *key, int slot)
 {
@@ -2568,6 +2597,9 @@ static enum btrfs_tree_block_status check_leaf_item(struct extent_buffer *leaf,
 		break;
 	case BTRFS_QGROUP_STATUS_KEY:
 		ret = check_qgroup_status_item(leaf, slot);
+		break;
+	case BTRFS_QGROUP_RELATION_KEY:
+		ret = check_qgroup_relation_item(leaf, key, slot);
 		break;
 	case BTRFS_IDENTITY_REMAP_KEY:
 	case BTRFS_REMAP_KEY:
