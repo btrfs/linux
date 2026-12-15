@@ -1582,6 +1582,11 @@ out:
 	return ret;
 }
 
+static bool valid_src_dst_level(u64 src, u64 dst)
+{
+	return btrfs_qgroup_level(src) < btrfs_qgroup_level(dst);
+}
+
 /*
  * Add relation between @src and @dst qgroup. The @prealloc is allocated by the
  * callers and transferred here (either used or freed on error).
@@ -1598,7 +1603,7 @@ int btrfs_add_qgroup_relation(struct btrfs_trans_handle *trans, u64 src, u64 dst
 	ASSERT(prealloc);
 
 	/* Check the level of src and dst first */
-	if (btrfs_qgroup_level(src) >= btrfs_qgroup_level(dst)) {
+	if (!valid_src_dst_level(src, dst)) {
 		kfree(prealloc);
 		return -EINVAL;
 	}
@@ -1713,6 +1718,9 @@ int btrfs_del_qgroup_relation(struct btrfs_trans_handle *trans, u64 src,
 {
 	struct btrfs_fs_info *fs_info = trans->fs_info;
 	int ret = 0;
+
+	if (!valid_src_dst_level(src, dst))
+		return -EINVAL;
 
 	mutex_lock(&fs_info->qgroup_ioctl_lock);
 	ret = __del_qgroup_relation(trans, src, dst);
