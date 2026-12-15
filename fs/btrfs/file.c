@@ -2406,7 +2406,8 @@ static int btrfs_insert_replace_extent(struct btrfs_trans_handle *trans,
 		ret = btrfs_inc_extent_ref(trans, &ref);
 	}
 
-	extent_info->insertions++;
+	if (!ret)
+		extent_info->insertions++;
 
 	return ret;
 }
