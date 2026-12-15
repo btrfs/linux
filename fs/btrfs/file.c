@@ -2406,8 +2406,15 @@ static int btrfs_insert_replace_extent(struct btrfs_trans_handle *trans,
 		ret = btrfs_inc_extent_ref(trans, &ref);
 	}
 
-	if (!ret)
+	if (!ret) {
 		extent_info->insertions++;
+		/*
+		 * A new preallocated file extent is inserted.
+		 * Inode flag should reflect this.
+		 */
+		if (extent_info->is_new_extent)
+			inode->flags |= BTRFS_INODE_PREALLOC;
+	}
 
 	return ret;
 }
