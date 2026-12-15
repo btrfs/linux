@@ -191,6 +191,13 @@ static int iterate_object_props(struct btrfs_root *root,
 		btrfs_item_key_to_cpu(leaf, &key, slot);
 		if (key.objectid != objectid)
 			break;
+		/*
+		 * The iteration starts after the inode item. If that item ended
+		 * its leaf, the next leaf starts with the inode's back references,
+		 * and the xattrs come after them.
+		 */
+		if (key.type < BTRFS_XATTR_ITEM_KEY)
+			goto next_slot;
 		if (key.type != BTRFS_XATTR_ITEM_KEY)
 			break;
 
