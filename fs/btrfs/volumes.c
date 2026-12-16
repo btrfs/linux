@@ -8537,8 +8537,16 @@ int btrfs_init_writeback_bio_size(struct btrfs_fs_info *fs_info)
 		if (!device->bdev || test_bit(BTRFS_DEV_STATE_MISSING, &device->dev_state))
 			continue;
 		queue = bdev_get_queue(device->bdev);
-		io_opt = queue_io_opt(queue) ? :
-				queue_max_sectors(queue) << SECTOR_SHIFT;
+		io_opt = queue_io_opt(queue);
+		/*
+		 * Some devices report their physical block size as the
+		 * optimal I/O size. A bio size that small is not useful:
+		 * writeback that isn't plugged would send every few blocks to
+		 * the device as a separate request. Below 64K, use the
+		 * maximum request size, as when no hint is given.
+		 */
+		if (io_opt < BTRFS_STRIPE_LEN)
+			io_opt = queue_max_sectors(queue) << SECTOR_SHIFT;
 		writeback_bio_size = max(writeback_bio_size, io_opt);
 	}
 	mutex_unlock(&fs_devices->device_list_mutex);
