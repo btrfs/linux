@@ -524,6 +524,7 @@ static void btrfs_submit_mirrored_bio(struct btrfs_io_context *bioc, int dev_nr)
 {
 	struct bio *orig_bio = bioc->orig_bio, *bio;
 	struct btrfs_bio *orig_bbio = btrfs_bio(orig_bio);
+	struct btrfs_device *dev = bioc->stripes[dev_nr].dev;
 
 	ASSERT(bio_op(orig_bio) != REQ_OP_READ);
 
@@ -532,11 +533,12 @@ static void btrfs_submit_mirrored_bio(struct btrfs_io_context *bioc, int dev_nr)
 		bio = orig_bio;
 		bio->bi_end_io = btrfs_orig_write_end_io;
 	} else {
-		/* We need to use endio_work to run end_io in task context. */
-		bio = bio_alloc_clone(NULL, orig_bio, GFP_NOFS, &btrfs_bioset);
+		/* Only a clone with a bdev inherits the blkcg of orig_bio. */
+		bio = bio_alloc_clone(dev->bdev, orig_bio, GFP_NOFS, &btrfs_bioset);
 		bio_inc_remaining(orig_bio);
 		btrfs_bio_init(btrfs_bio(bio), orig_bbio->inode,
 			       orig_bbio->file_offset, NULL, NULL);
+		/* We need to use endio_work to run end_io in task context. */
 		bio->bi_end_io = btrfs_clone_write_end_io;
 	}
 
@@ -544,7 +546,7 @@ static void btrfs_submit_mirrored_bio(struct btrfs_io_context *bioc, int dev_nr)
 	bio->bi_iter.bi_sector = bioc->stripes[dev_nr].physical >> SECTOR_SHIFT;
 	bioc->stripes[dev_nr].bioc = bioc;
 	bioc->size = bio->bi_iter.bi_size;
-	btrfs_submit_dev_bio(bioc->stripes[dev_nr].dev, bio);
+	btrfs_submit_dev_bio(dev, bio);
 }
 
 static void btrfs_submit_bio(struct bio *bio, struct btrfs_io_context *bioc,
