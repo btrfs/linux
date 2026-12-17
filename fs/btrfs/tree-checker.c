@@ -1352,11 +1352,6 @@ static int check_inode_item(struct extent_buffer *leaf,
 		return -EUCLEAN;
 	}
 
-	/*
-	 * For size and nbytes it's better not to be too strict, as for dir
-	 * item its size/nbytes can easily get wrong, but doesn't affect
-	 * anything in the fs. So here we skip the check.
-	 */
 	mode = btrfs_inode_mode(leaf, iitem);
 	if (unlikely(mode & ~valid_mask)) {
 		inode_item_err(leaf, slot,
@@ -1382,6 +1377,17 @@ static int check_inode_item(struct extent_buffer *leaf,
 		inode_item_err(leaf, slot,
 		       "invalid nlink: has %u expect no more than 1 for dir",
 			btrfs_inode_nlink(leaf, iitem));
+		return -EUCLEAN;
+	}
+	/*
+	 * The on-disk size must fit in a signed loff_t.  Skip directories
+	 * as their size accounting may be incorrect on older filesystems.
+	 * Leave nbytes unchecked for the same compatibility reasons.
+	 */
+	if (unlikely(!S_ISDIR(mode) && btrfs_inode_size(leaf, iitem) > S64_MAX)) {
+		inode_item_err(leaf, slot,
+			       "invalid inode size: has %llu expect [0, %lld]",
+			       btrfs_inode_size(leaf, iitem), S64_MAX);
 		return -EUCLEAN;
 	}
 	btrfs_inode_split_flags(btrfs_inode_flags(leaf, iitem), &flags, &ro_flags);
