@@ -5950,14 +5950,14 @@ static int log_new_dir_dentries(struct btrfs_trans_handle *trans,
 
 	trace_btrfs_log_new_dir_dentries_enter(trans, start_inode);
 
+	/* Pairs with btrfs_add_delayed_iput() below. */
+	ihold(&curr_inode->vfs_inode);
+
 	path = btrfs_alloc_path();
 	if (!path) {
 		ret = -ENOMEM;
 		goto out;
 	}
-
-	/* Pairs with btrfs_add_delayed_iput below. */
-	ihold(&curr_inode->vfs_inode);
 
 	while (true) {
 		struct btrfs_key key;
