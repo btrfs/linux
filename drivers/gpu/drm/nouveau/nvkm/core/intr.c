@@ -91,7 +91,7 @@ static void
 nvkm_intr_allow_locked(struct nvkm_intr *intr, int leaf, u32 mask)
 {
 	intr->mask[leaf] |= mask;
-	if (intr->func->allow) {
+	if (intr->subdev->device->intr.armed && intr->func->allow) {
 		if (intr->func->reset)
 			intr->func->reset(intr, leaf, mask);
 		intr->func->allow(intr, leaf, mask);
@@ -120,7 +120,7 @@ static void
 nvkm_intr_block_locked(struct nvkm_intr *intr, int leaf, u32 mask)
 {
 	intr->mask[leaf] &= ~mask;
-	if (intr->func->block)
+	if (intr->subdev->device->intr.armed && intr->func->block)
 		intr->func->block(intr, leaf, mask);
 }
 
@@ -239,8 +239,8 @@ nvkm_intr_add(const struct nvkm_intr_func *func, const struct nvkm_intr_data *da
 	intr->data = data;
 	intr->subdev = subdev;
 	intr->leaves = leaves;
-	intr->stat = kcalloc(leaves, sizeof(*intr->stat), GFP_KERNEL);
-	intr->mask = kcalloc(leaves, sizeof(*intr->mask), GFP_KERNEL);
+	intr->stat = kzalloc_objs(*intr->stat, leaves);
+	intr->mask = kzalloc_objs(*intr->mask, leaves);
 	if (!intr->stat || !intr->mask) {
 		kfree(intr->stat);
 		return -ENOMEM;
