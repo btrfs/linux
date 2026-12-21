@@ -93,7 +93,6 @@ int btrfs_init_dev_replace(struct btrfs_fs_info *fs_info)
 	key.offset = 0;
 	ret = btrfs_search_slot(NULL, dev_root, &key, path, 0, 0);
 	if (ret) {
-no_valid_dev_replace_entry_found:
 		/*
 		 * We don't have a replace item or it's corrupted.  If there is
 		 * a replace target, fail the mount.
@@ -126,12 +125,7 @@ no_valid_dev_replace_entry_found:
 	item_size = btrfs_item_size(eb, slot);
 	ptr = btrfs_item_ptr(eb, slot, struct btrfs_dev_replace_item);
 
-	if (item_size != sizeof(struct btrfs_dev_replace_item)) {
-		btrfs_warn(fs_info,
-			"dev_replace entry found has unexpected size, ignore entry");
-		goto no_valid_dev_replace_entry_found;
-	}
-
+	ASSERT(item_size == sizeof(struct btrfs_dev_replace_item));
 	src_devid = btrfs_dev_replace_src_devid(eb, ptr);
 	dev_replace->cont_reading_from_srcdev_mode =
 		btrfs_dev_replace_cont_reading_from_srcdev_mode(eb, ptr);
@@ -366,7 +360,7 @@ int btrfs_run_dev_replace(struct btrfs_trans_handle *trans)
 	if (!path)
 		return -ENOMEM;
 
-	ret = btrfs_search_slot(trans, dev_root, &key, path, -1, 1);
+	ret = btrfs_search_slot(trans, dev_root, &key, path, 0, 1);
 	if (ret < 0) {
 		btrfs_warn(fs_info,
 			   "error %d while searching for dev_replace item!",
@@ -374,28 +368,9 @@ int btrfs_run_dev_replace(struct btrfs_trans_handle *trans)
 		return ret;
 	}
 
-	if (ret == 0 &&
-	    btrfs_item_size(path->nodes[0], path->slots[0]) < sizeof(*ptr)) {
-		/*
-		 * need to delete old one and insert a new one.
-		 * Since no attempt is made to recover any old state, if the
-		 * dev_replace state is 'running', the data on the target
-		 * drive is lost.
-		 * It would be possible to recover the state: just make sure
-		 * that the beginning of the item is never changed and always
-		 * contains all the essential information. Then read this
-		 * minimal set of information and use it as a base for the
-		 * new state.
-		 */
-		ret = btrfs_del_item(trans, dev_root, path);
-		if (ret != 0) {
-			btrfs_warn(fs_info,
-				   "delete too small dev_replace item failed %d!",
-				   ret);
-			return ret;
-		}
-		ret = 1;
-	}
+	if (ret == 0)
+		ASSERT(btrfs_item_size(path->nodes[0], path->slots[0]) ==
+		       sizeof(*ptr));
 
 	if (ret == 1) {
 		/* need to insert a new item */

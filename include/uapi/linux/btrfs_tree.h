@@ -1144,8 +1144,10 @@ struct btrfs_dev_stats_item {
 
 struct btrfs_dev_replace_item {
 	/*
-	 * grow this item struct at the end for future enhancements and keep
-	 * the existing values unchanged
+	 * Grow this item struct at the end for future enhancements and keep
+	 * the existing values unchanged.
+	 * A new flag is required to expand the structure, otherwise larger
+	 * item will be rejected by tree-checker.
 	 */
 	__le64 src_devid;
 	__le64 cursor_left;

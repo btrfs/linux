@@ -2524,6 +2524,27 @@ static int check_free_space_bitmap(struct extent_buffer *leaf,
 	return 0;
 }
 
+static int check_replace_item(struct extent_buffer *leaf,
+			      struct btrfs_key *key, int slot)
+{
+	struct btrfs_dev_replace_item *ri;
+
+	if (unlikely(key->objectid != 0 || key->offset != 0)) {
+		generic_err(leaf, slot,
+	"invalid key objectid/offset, has objectid %llu offset %llu expect 0/0",
+			    key->objectid, key->offset);
+		return -EUCLEAN;
+	}
+
+	if (unlikely(btrfs_item_size(leaf, slot) != sizeof(*ri))) {
+		generic_err(leaf, slot,
+		"invalid item size for dev replace item, has %u expect %zu",
+			    btrfs_item_size(leaf, slot), sizeof(*ri));
+		return -EUCLEAN;
+	}
+	return 0;
+}
+
 /*
  * Common point to switch the item-specific validation.
  */
@@ -2611,6 +2632,9 @@ static enum btrfs_tree_block_status check_leaf_item(struct extent_buffer *leaf,
 	case BTRFS_REMAP_KEY:
 	case BTRFS_REMAP_BACKREF_KEY:
 		ret = check_remap_key(leaf, key, slot);
+		break;
+	case BTRFS_DEV_REPLACE_KEY:
+		ret = check_replace_item(leaf, key, slot);
 		break;
 	}
 
