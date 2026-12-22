@@ -157,14 +157,14 @@ static unsigned long btrfs_compr_pool_scan(struct shrinker *sh, struct shrink_co
 	struct list_head *tmp, *next;
 	int freed;
 
-	if (compr_pool.count == 0)
+	if (READ_ONCE(compr_pool.count) == 0)
 		return SHRINK_STOP;
 
 	/* For now, just simply drain the whole list. */
 	spin_lock(&compr_pool.lock);
 	list_splice_init(&compr_pool.list, &remove);
 	freed = compr_pool.count;
-	compr_pool.count = 0;
+	WRITE_ONCE(compr_pool.count, 0);
 	spin_unlock(&compr_pool.lock);
 
 	list_for_each_safe(tmp, next, &remove) {
@@ -192,7 +192,7 @@ struct folio *btrfs_alloc_compr_folio(struct btrfs_fs_info *fs_info, gfp_t gfp)
 	if (compr_pool.count > 0) {
 		folio = list_first_entry(&compr_pool.list, struct folio, lru);
 		list_del_init(&folio->lru);
-		compr_pool.count--;
+		WRITE_ONCE(compr_pool.count, compr_pool.count - 1);
 	}
 	spin_unlock(&compr_pool.lock);
 
@@ -216,7 +216,7 @@ void btrfs_free_compr_folio(struct folio *folio)
 		do_free = true;
 	} else {
 		list_add(&folio->lru, &compr_pool.list);
-		compr_pool.count++;
+		WRITE_ONCE(compr_pool.count, compr_pool.count + 1);
 	}
 	spin_unlock(&compr_pool.lock);
 
