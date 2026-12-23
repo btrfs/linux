@@ -682,16 +682,17 @@ dotry:
 	s->sync_packet = -1;
 	s->inpacket_head = -1;
 	sk->iso_frame_balance = 0;
+	sk->idle_inurb = sk->inurb[USB_STREAM_NURBS - 2];
+	sk->idle_outurb = sk->outurb[USB_STREAM_NURBS - 2];
+	sk->completed_inurb = sk->inurb[USB_STREAM_NURBS - 1];
+	sk->completed_outurb = sk->outurb[USB_STREAM_NURBS - 1];
 	++try;
 	for (u = 0; u < 2; u++) {
 		struct urb *inurb = sk->inurb[u];
 		struct urb *outurb = sk->outurb[u];
 
 		playback_prep_freqn(sk, outurb);
-		inurb->number_of_packets = outurb->number_of_packets;
-		inurb->transfer_buffer_length =
-			inurb->number_of_packets *
-			inurb->iso_frame_desc[0].length;
+		prepare_inurb(outurb->number_of_packets, inurb);
 
 		if (u == 0) {
 			int now;
@@ -707,14 +708,14 @@ dotry:
 			dev_err(&sk->dev->dev,
 				"%s: usb_submit_urb(sk->inurb[%i]) returned %i\n",
 				__func__, u, err);
-			return err;
+			goto stop;
 		}
 		err = usb_submit_urb(outurb, GFP_ATOMIC);
 		if (err < 0) {
 			dev_err(&sk->dev->dev,
 				"%s: usb_submit_urb(sk->outurb[%i]) returned %i\n",
 				__func__, u, err);
-			return err;
+			goto stop;
 		}
 
 		if (inurb->start_frame != outurb->start_frame) {
@@ -739,11 +740,6 @@ check_retry:
 		return -EFAULT;
 	}
 
-	sk->idle_inurb = sk->inurb[USB_STREAM_NURBS - 2];
-	sk->idle_outurb = sk->outurb[USB_STREAM_NURBS - 2];
-	sk->completed_inurb = sk->inurb[USB_STREAM_NURBS - 1];
-	sk->completed_outurb = sk->outurb[USB_STREAM_NURBS - 1];
-
 /* wait, check */
 	{
 		int wait_ms = 3000;
@@ -754,7 +750,14 @@ check_retry:
 		}
 	}
 
-	return s->state == usb_stream_ready ? 0 : -EFAULT;
+	if (s->state == usb_stream_ready)
+		return 0;
+
+	err = -EFAULT;
+stop:
+	/* kill the URBs that were already submitted */
+	usb_stream_stop(sk);
+	return err;
 }
 
 
@@ -767,9 +770,13 @@ void usb_stream_stop(struct usb_stream_kernel *sk)
 	if (!sk->s)
 		return;
 	for (u = 0; u < USB_STREAM_NURBS; ++u) {
-		usb_kill_urb(sk->inurb[u]);
-		usb_kill_urb(sk->outurb[u]);
+		usb_poison_urb(sk->inurb[u]);
+		usb_poison_urb(sk->outurb[u]);
 	}
 	sk->s->state = usb_stream_stopped;
+	for (u = 0; u < USB_STREAM_NURBS; ++u) {
+		usb_unpoison_urb(sk->inurb[u]);
+		usb_unpoison_urb(sk->outurb[u]);
+	}
 	msleep(400);
 }

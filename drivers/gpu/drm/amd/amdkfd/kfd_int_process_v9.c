@@ -28,6 +28,7 @@
 #include "kfd_device_queue_manager.h"
 #include "kfd_smi_events.h"
 #include "amdgpu_ras.h"
+#include "amdgpu_ras_mgr.h"
 
 /*
  * GFX9 SQ Interrupts
@@ -123,6 +124,28 @@ enum SQ_INTERRUPT_ERROR_TYPE {
 #define KFD_SQ_INT_DATA__ERR_TYPE__SHIFT 20
 
 /*
+ * PTL (Peak TOPS Limiter) register skip notification.
+ * When FW skips a privileged register access, it sends interrupt 177
+ * with GENERIC1 and provides packet type info in CPC_INT_CNTX_ID[31:28].
+ */
+#define CPC_PTL_PACKET_TYPE_SET_UCONFIG_REG	1
+#define CPC_PTL_PACKET_TYPE_SET_SH_REG		2
+#define CPC_PTL_PACKET_TYPE_COPY_DATA_READ	3
+#define CPC_PTL_PACKET_TYPE_COPY_DATA_WRITE	4
+#define CPC_PTL_PACKET_TYPE_WRITE_DATA		5
+#define CPC_PTL_PACKET_TYPE_COND_WRITE		6
+#define CPC_PTL_PACKET_TYPE_WAIT_REG_MEM	7
+#define CPC_PTL_PACKET_TYPE_WAIT_REG_MEM64	8
+
+/* CPC_INT_CNTX_ID[31:28]: packet type that was skipped */
+#define CPC_INT_CNTX_ID__PACKET_TYPE__SHIFT	28
+#define CPC_INT_CNTX_ID__PACKET_TYPE_MASK	0xF0000000
+
+/* CPC_INT_INFO[30:28]: queue ID */
+#define CPC_INT_INFO__QUEUE_ID__SHIFT		28
+#define CPC_INT_INFO__QUEUE_ID_MASK		0x70000000
+
+/*
  * The debugger will send user data(m0) with PRIV=1 to indicate it requires
  * notification from the KFD with the following queue id (DOORBELL_ID) and
  * trap code (TRAP_CODE).
@@ -140,6 +163,30 @@ enum SQ_INTERRUPT_ERROR_TYPE {
 #define KFD_DEBUG_CP_BAD_OP_ECODE(ctxid0)	(((ctxid0) &		\
 				KFD_DEBUG_CP_BAD_OP_ECODE_MASK)		\
 				>> KFD_DEBUG_CP_BAD_OP_ECODE_SHIFT)
+
+static const char *cpc_packet_type_name(uint32_t packet_type)
+{
+	switch (packet_type) {
+	case CPC_PTL_PACKET_TYPE_SET_UCONFIG_REG:
+		return "SET_UCONFIG_REG";
+	case CPC_PTL_PACKET_TYPE_SET_SH_REG:
+		return "SET_SH_REG";
+	case CPC_PTL_PACKET_TYPE_COPY_DATA_READ:
+		return "COPY_DATA_READ";
+	case CPC_PTL_PACKET_TYPE_COPY_DATA_WRITE:
+		return "COPY_DATA_WRITE";
+	case CPC_PTL_PACKET_TYPE_WRITE_DATA:
+		return "WRITE_DATA";
+	case CPC_PTL_PACKET_TYPE_COND_WRITE:
+		return "COND_WRITE";
+	case CPC_PTL_PACKET_TYPE_WAIT_REG_MEM:
+		return "WAIT_REG_MEM";
+	case CPC_PTL_PACKET_TYPE_WAIT_REG_MEM64:
+		return "WAIT_REG_MEM64";
+	default:
+		return "UNKNOWN";
+	}
+}
 
 static void event_interrupt_poison_consumption_v9(struct kfd_node *dev,
 				uint16_t pasid, uint16_t client_id)
@@ -228,7 +275,11 @@ static void event_interrupt_poison_consumption_v9(struct kfd_node *dev,
 
 	kfd_signal_poison_consumed_event(dev, pasid);
 
-	event_id = amdgpu_ras_acquire_event_id(dev->adev, type);
+	if (amdgpu_uniras_enabled(dev->adev))
+		event_id = amdgpu_ras_mgr_gen_ras_event_seqno(dev->adev,
+					RAS_SEQNO_TYPE_POISON_CONSUMPTION);
+	else
+		event_id = amdgpu_ras_acquire_event_id(dev->adev, type);
 
 	RAS_EVENT_LOG(dev->adev, event_id,
 		      "poison is consumed by client %d, kick off gpu reset flow\n", client_id);
@@ -347,11 +398,31 @@ static bool event_interrupt_isr_v9(struct kfd_node *dev,
 		source_id == SOC15_INTSRC_SDMA_ECC ||
 		source_id == SOC15_INTSRC_SQ_INTERRUPT_MSG ||
 		source_id == SOC15_INTSRC_CP_BAD_OPCODE ||
+		(client_id == SOC15_IH_CLIENTID_GRBM_CP &&
+		 source_id == SOC15_INTSRC_CP_PTL_REG_SKIP) ||
 		KFD_IRQ_IS_FENCE(client_id, source_id) ||
 		((client_id == SOC15_IH_CLIENTID_VMC ||
 		client_id == SOC15_IH_CLIENTID_VMC1 ||
 		client_id == SOC15_IH_CLIENTID_UTCL2) &&
 		!amdgpu_no_queue_eviction_on_vm_fault);
+}
+
+static void gfx_9_clean_fault(uint16_t pasid)
+{
+	struct kfd_process *p;
+	struct kfd_process_device *pdd = NULL;
+	struct device_queue_manager *dqm;
+
+	p = kfd_lookup_process_by_pasid(pasid, &pdd);
+
+	if (!pdd)
+		return;
+
+	/* To clean the GFX fault state on the faulting device */
+	dqm = pdd->dev->dqm;
+	dqm->ops.clean_process_queues_cpsch(dqm, &pdd->qpd);
+
+	kfd_unref_process(p);
 }
 
 static void event_interrupt_wq_v9(struct kfd_node *dev,
@@ -374,7 +445,7 @@ static void event_interrupt_wq_v9(struct kfd_node *dev,
 	    client_id == SOC15_IH_CLIENTID_SE2SH ||
 	    client_id == SOC15_IH_CLIENTID_SE3SH) {
 		if (source_id == SOC15_INTSRC_CP_END_OF_PIPE)
-			kfd_signal_event_interrupt(pasid, context_id0, 32);
+			kfd_signal_event_interrupt(pasid, context_id0, 32, true);
 		else if (source_id == SOC15_INTSRC_SQ_INTERRUPT_MSG) {
 			sq_int_data = KFD_CONTEXT_ID_GET_SQ_INT_DATA(context_id0, context_id1);
 			encoding = REG_GET_FIELD(context_id0, SQ_INTERRUPT_WORD_WAVE_CTXID, ENCODING);
@@ -508,13 +579,41 @@ static void event_interrupt_wq_v9(struct kfd_node *dev,
 			default:
 				break;
 			}
-			kfd_signal_event_interrupt(pasid, sq_int_data, 24);
+			kfd_signal_event_interrupt(pasid, sq_int_data, 24, true);
 		} else if (source_id == SOC15_INTSRC_CP_BAD_OPCODE &&
 			   KFD_DBG_EC_TYPE_IS_PACKET(KFD_DEBUG_CP_BAD_OP_ECODE(context_id0))) {
 			kfd_set_dbg_ev_from_interrupt(dev, pasid,
 				KFD_DEBUG_DOORBELL_ID(context_id0),
 				KFD_EC_MASK(KFD_DEBUG_CP_BAD_OP_ECODE(context_id0)),
 				NULL, 0);
+		} else if (source_id == SOC15_INTSRC_CP_PTL_REG_SKIP) {
+			uint32_t packet_type, queue_id;
+			uint32_t skipped_addr;
+
+			/*
+			 * PTL (Peak TOPS Limiter) register skip notification.
+			 * FW skipped a privileged register access and is notifying KFD.
+			 * Data from IH entry (not registers):
+			 * - context_id0 contains CPC_INT_CNTX_ID with packet type in [31:28]
+			 * - context_id1 contains CPC_INT_INFO with queue ID in [30:28]
+			 * - context_id2 contains CPC_INT_ADDR (skipped register address)
+			 * - PASID comes from CPC_INT_PASID (already extracted from IH entry)
+			 */
+			skipped_addr = SOC15_CONTEXT_ID2_FROM_IH_ENTRY(ih_ring_entry);
+
+			/* Extract packet type from CPC_INT_CNTX_ID[31:28] */
+			packet_type = (context_id0 & CPC_INT_CNTX_ID__PACKET_TYPE_MASK) >>
+					CPC_INT_CNTX_ID__PACKET_TYPE__SHIFT;
+
+			/* Extract queue ID from CPC_INT_INFO[30:28] */
+			queue_id = (context_id1 & CPC_INT_INFO__QUEUE_ID_MASK) >>
+					CPC_INT_INFO__QUEUE_ID__SHIFT;
+
+			dev_info_ratelimited(dev->adev->dev,
+				"PTL: AQL request was rejected due to incompatible user input; please verify your PTL configuration.");
+			dev_dbg_ratelimited(dev->adev->dev,
+				"PTL: register access skipped - pasid 0x%x, queue %u, packet %s, addr 0x%x\n",
+				pasid, queue_id, cpc_packet_type_name(packet_type), skipped_addr);
 		}
 	} else if (client_id == SOC15_IH_CLIENTID_SDMA0 ||
 		   client_id == SOC15_IH_CLIENTID_SDMA1 ||
@@ -525,7 +624,7 @@ static void event_interrupt_wq_v9(struct kfd_node *dev,
 		   client_id == SOC15_IH_CLIENTID_SDMA6 ||
 		   client_id == SOC15_IH_CLIENTID_SDMA7) {
 		if (source_id == SOC15_INTSRC_SDMA_TRAP) {
-			kfd_signal_event_interrupt(pasid, context_id0 & 0xfffffff, 28);
+			kfd_signal_event_interrupt(pasid, context_id0 & 0xfffffff, 28, true);
 		} else if (source_id == SOC15_INTSRC_SDMA_ECC) {
 			event_interrupt_poison_consumption_v9(dev, pasid, client_id);
 			return;
@@ -541,6 +640,13 @@ static void event_interrupt_wq_v9(struct kfd_node *dev,
 			event_interrupt_poison_consumption_v9(dev, pasid, client_id);
 			return;
 		}
+
+		/* GPR cleaner for GFX9 MI-series GPUs */
+		if (KFD_GC_VERSION(dev) == IP_VERSION(9, 4, 2) ||
+		    KFD_GC_VERSION(dev) == IP_VERSION(9, 4, 3) ||
+		    KFD_GC_VERSION(dev) == IP_VERSION(9, 4, 4) ||
+		    KFD_GC_VERSION(dev) == IP_VERSION(9, 5, 0))
+			gfx_9_clean_fault(pasid);
 
 		info.vmid = vmid;
 		info.mc_id = client_id;
@@ -566,7 +672,7 @@ static void event_interrupt_wq_v9(struct kfd_node *dev,
 						sizeof(exception_data));
 		kfd_smi_event_update_vmfault(dev, pasid);
 	} else if (KFD_IRQ_IS_FENCE(client_id, source_id)) {
-		kfd_process_close_interrupt_drain(pasid);
+		amdgpu_pasid_drain_irq_done(pasid);
 	}
 }
 

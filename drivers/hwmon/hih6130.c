@@ -36,7 +36,7 @@ struct hih6130 {
 	struct i2c_client *client;
 	struct mutex lock;
 	bool valid;
-	unsigned long last_update;
+	u64 last_update;
 	int temperature;
 	int humidity;
 	size_t write_length;
@@ -107,7 +107,8 @@ static int hih6130_update_measurements(struct device *dev)
 	 * than it can react against better response times in conditions more
 	 * favourable than specified in the datasheet.
 	 */
-	if (time_after(jiffies, hih6130->last_update + HZ) || !hih6130->valid) {
+	if (time_after64(get_jiffies_64(), hih6130->last_update + HZ) ||
+	    !hih6130->valid) {
 
 		/*
 		 * Write to slave address to request a measurement.
@@ -140,7 +141,7 @@ static int hih6130_update_measurements(struct device *dev)
 		t = (tmp[2] << 8) + tmp[3];
 		hih6130->temperature = hih6130_temp_ticks_to_millicelsius(t);
 
-		hih6130->last_update = jiffies;
+		hih6130->last_update = get_jiffies_64();
 		hih6130->valid = true;
 	}
 out:
@@ -168,7 +169,7 @@ static ssize_t hih6130_temperature_show(struct device *dev,
 	ret = hih6130_update_measurements(dev);
 	if (ret < 0)
 		return ret;
-	return sprintf(buf, "%d\n", hih6130->temperature);
+	return sysfs_emit(buf, "%d\n", hih6130->temperature);
 }
 
 /**
@@ -189,7 +190,7 @@ static ssize_t hih6130_humidity_show(struct device *dev,
 	ret = hih6130_update_measurements(dev);
 	if (ret < 0)
 		return ret;
-	return sprintf(buf, "%d\n", hih6130->humidity);
+	return sysfs_emit(buf, "%d\n", hih6130->humidity);
 }
 
 /* sysfs attributes */
@@ -215,7 +216,7 @@ static int hih6130_probe(struct i2c_client *client)
 		return -ENODEV;
 	}
 
-	hih6130 = devm_kzalloc(dev, sizeof(*hih6130), GFP_KERNEL);
+	hih6130 = devm_kzalloc_obj(dev, *hih6130);
 	if (!hih6130)
 		return -ENOMEM;
 
@@ -233,7 +234,7 @@ static int hih6130_probe(struct i2c_client *client)
 
 /* Device ID table */
 static const struct i2c_device_id hih6130_id[] = {
-	{ "hih6130" },
+	{ .name = "hih6130" },
 	{ }
 };
 MODULE_DEVICE_TABLE(i2c, hih6130_id);

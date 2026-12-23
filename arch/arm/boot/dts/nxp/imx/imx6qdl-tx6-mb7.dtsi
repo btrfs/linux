@@ -16,17 +16,17 @@
 
 	lcd-panel {
 		compatible = "edt,et057090dhu";
-		pixelclk-active = <0>;
+		power-supply = <&reg_lcd1_pwr>;
 	};
 
 	lvds0-panel {
 		compatible = "edt,etml1010g0dka";
-		pixelclk-active = <0>;
+		power-supply = <&reg_lcd1_pwr>;
 	};
 
 	lvds1-panel {
 		compatible = "edt,etml1010g0dka";
-		pixelclk-active = <0>;
+		power-supply = <&reg_lcd1_pwr>;
 	};
 };
 

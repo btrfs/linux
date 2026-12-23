@@ -8,19 +8,39 @@
 #include <linux/slab.h>
 
 #include "xe_exec_queue.h"
+#include "xe_gt_printk.h"
+#include "xe_guc_exec_queue_types.h"
 #include "xe_vm.h"
+
+/* Delay between retries while the suspend wait can't complete (VF recovery) */
+#define PREEMPT_FENCE_RETRY_DELAY_MS	100
 
 static void preempt_fence_work_func(struct work_struct *w)
 {
 	bool cookie = dma_fence_begin_signalling();
 	struct xe_preempt_fence *pfence =
-		container_of(w, typeof(*pfence), preempt_work);
+		container_of(to_delayed_work(w), typeof(*pfence), preempt_work);
 	struct xe_exec_queue *q = pfence->q;
 
 	if (pfence->error) {
 		dma_fence_set_error(&pfence->base, pfence->error);
 	} else if (!q->ops->reset_status(q)) {
 		int err = q->ops->suspend_wait(q);
+
+		if (err == -EAGAIN) {
+			xe_gt_dbg(q->gt, "PREEMPT FENCE RETRY guc_id=%d",
+				  q->guc->id);
+			/*
+			 * Don't retry back to back: we get EAGAIN immediately
+			 * while VF recovery is pending, so an immediate requeue
+			 * would spin the ordered wq and could starve the recovery.
+			 */
+			queue_delayed_work(q->vm->xe->preempt_fence_wq,
+					   &pfence->preempt_work,
+					   msecs_to_jiffies(PREEMPT_FENCE_RETRY_DELAY_MS));
+			dma_fence_end_signalling(cookie);
+			return;
+		}
 
 		if (err)
 			dma_fence_set_error(&pfence->base, err);
@@ -63,7 +83,14 @@ static bool preempt_fence_enable_signaling(struct dma_fence *fence)
 	struct xe_exec_queue *q = pfence->q;
 
 	pfence->error = q->ops->suspend(q);
-	queue_work(q->vm->xe->preempt_fence_wq, &pfence->preempt_work);
+	/*
+	 * Record a successful suspend so the rebind worker only resumes queues
+	 * that were actually suspended; a failed suspend() leaves the queue
+	 * un-suspended and must not be paired with a resume().
+	 */
+	if (!pfence->error)
+		WRITE_ONCE(q->lr.suspended, true);
+	queue_delayed_work(q->vm->xe->preempt_fence_wq, &pfence->preempt_work, 0);
 	return true;
 }
 
@@ -90,12 +117,12 @@ struct xe_preempt_fence *xe_preempt_fence_alloc(void)
 {
 	struct xe_preempt_fence *pfence;
 
-	pfence = kmalloc(sizeof(*pfence), GFP_KERNEL);
+	pfence = kmalloc_obj(*pfence);
 	if (!pfence)
 		return ERR_PTR(-ENOMEM);
 
 	INIT_LIST_HEAD(&pfence->link);
-	INIT_WORK(&pfence->preempt_work, preempt_fence_work_func);
+	INIT_DELAYED_WORK(&pfence->preempt_work, preempt_fence_work_func);
 
 	return pfence;
 }
@@ -136,7 +163,7 @@ xe_preempt_fence_arm(struct xe_preempt_fence *pfence, struct xe_exec_queue *q,
 	pfence->q = xe_exec_queue_get(q);
 	spin_lock_init(&pfence->lock);
 	dma_fence_init(&pfence->base, &preempt_fence_ops,
-		      &pfence->lock, context, seqno);
+		      &pfence->lock, context, seqno, 0);
 
 	return &pfence->base;
 }

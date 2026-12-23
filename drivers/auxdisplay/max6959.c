@@ -11,13 +11,12 @@
 #include <linux/bitrev.h>
 #include <linux/bits.h>
 #include <linux/container_of.h>
+#include <linux/device/devres.h>
 #include <linux/err.h>
 #include <linux/i2c.h>
-#include <linux/mod_devicetable.h>
 #include <linux/module.h>
 #include <linux/pm.h>
 #include <linux/regmap.h>
-#include <linux/slab.h>
 #include <linux/types.h>
 #include <linux/workqueue.h>
 
@@ -86,10 +85,7 @@ static const struct linedisp_ops max6959_linedisp_ops = {
 
 static int max6959_enable(struct max6959_priv *priv, bool enable)
 {
-	u8 mask = REG_CONFIGURATION_S_BIT;
-	u8 value = enable ? mask : 0;
-
-	return regmap_update_bits(priv->regmap, REG_CONFIGURATION, mask, value);
+	return regmap_assign_bits(priv->regmap, REG_CONFIGURATION, REG_CONFIGURATION_S_BIT, enable);
 }
 
 static void max6959_power_off(void *priv)
@@ -123,7 +119,7 @@ static int max6959_i2c_probe(struct i2c_client *client)
 	struct max6959_priv *priv;
 	int ret;
 
-	priv = devm_kzalloc(dev, sizeof(*priv), GFP_KERNEL);
+	priv = devm_kzalloc_obj(dev, *priv);
 	if (!priv)
 		return -ENOMEM;
 
@@ -165,7 +161,7 @@ static int max6959_resume(struct device *dev)
 static DEFINE_SIMPLE_DEV_PM_OPS(max6959_pm_ops, max6959_suspend, max6959_resume);
 
 static const struct i2c_device_id max6959_i2c_id[] = {
-	{ "max6959" },
+	{ .name = "max6959" },
 	{ }
 };
 MODULE_DEVICE_TABLE(i2c, max6959_i2c_id);

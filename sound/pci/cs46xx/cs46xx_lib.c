@@ -303,19 +303,25 @@ static void snd_cs46xx_ac97_write(struct snd_ac97 *ac97,
 
 int snd_cs46xx_download(struct snd_cs46xx *chip,
 			u32 *src,
-                        unsigned long offset,
-                        unsigned long len)
+			unsigned long offset,
+			unsigned long len)
 {
+	struct snd_cs46xx_region *region;
 	void __iomem *dst;
-	unsigned int bank = offset >> 16;
+	unsigned long bank = offset >> 16;
 	offset = offset & 0xffff;
 
 	if (snd_BUG_ON((offset & 3) || (len & 3)))
 		return -EINVAL;
-	dst = chip->region.idx[bank+1].remap_addr + offset;
+	if (bank >= ARRAY_SIZE(chip->region.idx) - 1)
+		return -EINVAL;
+	region = &chip->region.idx[bank + 1];
+	if (len > region->size || offset > region->size - len)
+		return -EINVAL;
+	dst = region->remap_addr + offset;
 	len /= sizeof(u32);
 
-	/* writel already converts 32-bit value to right endianess */
+	/* writel already converts 32-bit value to right endianness */
 	while (len-- > 0) {
 		writel(*src++, dst);
 		dst += sizeof(u32);
@@ -387,7 +393,7 @@ static int load_firmware(struct snd_cs46xx *chip,
 	unsigned int nums, fwlen, fwsize;
 	const __le32 *fwdat;
 	struct dsp_module_desc *module = NULL;
-	const struct firmware *fw;
+	const struct firmware *fw __free(firmware) = NULL;
 	char fw_path[32];
 
 	sprintf(fw_path, "cs46xx/%s", fw_name);
@@ -395,13 +401,11 @@ static int load_firmware(struct snd_cs46xx *chip,
 	if (err < 0)
 		return err;
 	fwsize = fw->size / 4;
-	if (fwsize < 2) {
-		err = -EINVAL;
-		goto error;
-	}
+	if (fwsize < 2)
+		return -EINVAL;
 
 	err = -ENOMEM;
-	module = kzalloc(sizeof(*module), GFP_KERNEL);
+	module = kzalloc_obj(*module);
 	if (!module)
 		goto error;
 	module->module_name = kstrdup(fw_name, GFP_KERNEL);
@@ -414,7 +418,7 @@ static int load_firmware(struct snd_cs46xx *chip,
 	if (nums >= 40)
 		goto error_inval;
 	module->symbol_table.symbols =
-		kcalloc(nums, sizeof(struct dsp_symbol_entry), GFP_KERNEL);
+		kzalloc_objs(struct dsp_symbol_entry, nums);
 	if (!module->symbol_table.symbols)
 		goto error;
 	for (i = 0; i < nums; i++) {
@@ -434,7 +438,7 @@ static int load_firmware(struct snd_cs46xx *chip,
 	if (nums > 10)
 		goto error_inval;
 	module->segments =
-		kcalloc(nums, sizeof(struct dsp_segment_desc), GFP_KERNEL);
+		kzalloc_objs(struct dsp_segment_desc, nums);
 	if (!module->segments)
 		goto error;
 	for (i = 0; i < nums; i++) {
@@ -454,31 +458,35 @@ static int load_firmware(struct snd_cs46xx *chip,
 	}
 
 	*module_ret = module;
-	release_firmware(fw);
 	return 0;
 
  error_inval:
 	err = -EINVAL;
  error:
 	free_module_desc(module);
-	release_firmware(fw);
 	return err;
 }
 
 int snd_cs46xx_clear_BA1(struct snd_cs46xx *chip,
-                         unsigned long offset,
-                         unsigned long len) 
+			 unsigned long offset,
+			 unsigned long len)
 {
+	struct snd_cs46xx_region *region;
 	void __iomem *dst;
-	unsigned int bank = offset >> 16;
+	unsigned long bank = offset >> 16;
 	offset = offset & 0xffff;
 
 	if (snd_BUG_ON((offset & 3) || (len & 3)))
 		return -EINVAL;
-	dst = chip->region.idx[bank+1].remap_addr + offset;
+	if (bank >= ARRAY_SIZE(chip->region.idx) - 1)
+		return -EINVAL;
+	region = &chip->region.idx[bank + 1];
+	if (len > region->size || offset > region->size - len)
+		return -EINVAL;
+	dst = region->remap_addr + offset;
 	len /= sizeof(u32);
 
-	/* writel already converts 32-bit value to right endianess */
+	/* writel already converts 32-bit value to right endianness */
 	while (len-- > 0) {
 		writel(0, dst);
 		dst += sizeof(u32);
@@ -500,22 +508,18 @@ MODULE_FIRMWARE("cs46xx/ba1");
 
 static int load_firmware(struct snd_cs46xx *chip)
 {
-	const struct firmware *fw;
+	const struct firmware *fw __free(firmware) = NULL;
 	int i, size, err;
 
 	err = request_firmware(&fw, "cs46xx/ba1", &chip->pci->dev);
 	if (err < 0)
 		return err;
-	if (fw->size != sizeof(*chip->ba1)) {
-		err = -EINVAL;
-		goto error;
-	}
+	if (fw->size != sizeof(*chip->ba1))
+		return -EINVAL;
 
 	chip->ba1 = vmalloc(sizeof(*chip->ba1));
-	if (!chip->ba1) {
-		err = -ENOMEM;
-		goto error;
-	}
+	if (!chip->ba1)
+		return -ENOMEM;
 
 	memcpy_le32(chip->ba1, fw->data, sizeof(*chip->ba1));
 
@@ -524,11 +528,9 @@ static int load_firmware(struct snd_cs46xx *chip)
 	for (i = 0; i < BA1_MEMORY_COUNT; i++)
 		size += chip->ba1->memory[i].size;
 	if (size > BA1_DWORD_SIZE * 4)
-		err = -EINVAL;
+		return -EINVAL;
 
- error:
-	release_firmware(fw);
-	return err;
+	return 0;
 }
 
 static __maybe_unused int snd_cs46xx_download_image(struct snd_cs46xx *chip)
@@ -1252,7 +1254,10 @@ static int snd_cs46xx_capture_hw_params(struct snd_pcm_substream *substream,
 #ifdef CONFIG_SND_CS46XX_NEW_DSP
 	cs46xx_dsp_pcm_ostream_set_period (chip, params_period_bytes(hw_params));
 #endif
-	if (runtime->periods == CS46XX_FRAGS) {
+	if (params_periods(hw_params) == CS46XX_FRAGS &&
+	    params_buffer_bytes(hw_params) ==
+	    params_period_bytes(hw_params) * CS46XX_FRAGS &&
+	    params_buffer_bytes(hw_params) <= chip->capt.hw_buf.bytes) {
 		if (runtime->dma_area != chip->capt.hw_buf.area)
 			snd_pcm_lib_free_pages(substream);
 		snd_pcm_set_runtime_buffer(substream, &chip->capt.hw_buf);
@@ -1454,7 +1459,7 @@ static int _cs46xx_playback_open_channel (struct snd_pcm_substream *substream,in
 	struct snd_cs46xx_pcm * cpcm;
 	struct snd_pcm_runtime *runtime = substream->runtime;
 
-	cpcm = kzalloc(sizeof(*cpcm), GFP_KERNEL);
+	cpcm = kzalloc_obj(*cpcm);
 	if (cpcm == NULL)
 		return -ENOMEM;
 	if (snd_dma_alloc_pages(SNDRV_DMA_TYPE_DEV, &chip->pci->dev,
@@ -2751,13 +2756,12 @@ static inline void snd_cs46xx_remove_gameport(struct snd_cs46xx *chip) { }
 
 static ssize_t snd_cs46xx_io_read(struct snd_info_entry *entry,
 				  void *file_private_data,
-				  struct file *file, char __user *buf,
+				  struct file *file, char *buf,
 				  size_t count, loff_t pos)
 {
 	struct snd_cs46xx_region *region = entry->private_data;
 	
-	if (copy_to_user_fromio(buf, region->remap_addr + pos, count))
-		return -EFAULT;
+	memcpy_fromio(buf, region->remap_addr + pos, count);
 	return count;
 }
 
@@ -2774,7 +2778,7 @@ static int snd_cs46xx_proc_init(struct snd_card *card, struct snd_cs46xx *chip)
 		struct snd_cs46xx_region *region = &chip->region.idx[idx];
 		if (! snd_card_proc_new(card, region->name, &entry)) {
 			entry->content = SNDRV_INFO_CONTENT_DATA;
-			entry->private_data = chip;
+			entry->private_data = region;
 			entry->c.ops = &snd_cs46xx_proc_io_ops;
 			entry->size = region->size;
 			entry->mode = S_IFREG | 0400;
@@ -3049,7 +3053,7 @@ static int snd_cs46xx_chip_init(struct snd_cs46xx *chip)
 #endif
 
 	/*
-	 *  Assert the vaid frame signal so that we can start sending commands
+	 *  Assert the valid frame signal so that we can start sending commands
 	 *  to the AC97 codec.
 	 */
 	snd_cs46xx_pokeBA0(chip, BA0_ACCTL, ACCTL_VFRM | ACCTL_ESYN | ACCTL_RSTN);
@@ -3911,10 +3915,8 @@ int snd_cs46xx_create(struct snd_card *card,
 	snd_cs46xx_proc_init(card, chip);
 
 #ifdef CONFIG_PM_SLEEP
-	chip->saved_regs = devm_kmalloc_array(&pci->dev,
-					      ARRAY_SIZE(saved_regs),
-					      sizeof(*chip->saved_regs),
-					      GFP_KERNEL);
+	chip->saved_regs = devm_kmalloc_objs(&pci->dev, *chip->saved_regs,
+					     ARRAY_SIZE(saved_regs));
 	if (!chip->saved_regs)
 		return -ENOMEM;
 #endif

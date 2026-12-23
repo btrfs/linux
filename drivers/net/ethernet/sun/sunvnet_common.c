@@ -1167,9 +1167,13 @@ static inline struct sk_buff *vnet_skb_shape(struct sk_buff *skb, int ncookies)
 
 			/* copy the rest, with csum calculation */
 			*(__sum16 *)(skb->data + offset) = 0;
-			csum = skb_copy_and_csum_bits(skb, start,
-						      nskb->data + start,
-						      skb->len - start);
+			if (skb_copy_and_csum_bits(skb, start,
+						   nskb->data + start,
+						   skb->len - start, &csum)) {
+				dev_kfree_skb(nskb);
+				dev_kfree_skb(skb);
+				return NULL;
+			}
 
 			/* add in the header checksums */
 			if (skb->protocol == htons(ETH_P_IP)) {
@@ -1571,7 +1575,7 @@ static void __update_mc_list(struct vnet *vp, struct net_device *dev)
 		}
 
 		if (!m) {
-			m = kzalloc(sizeof(*m), GFP_ATOMIC);
+			m = kzalloc_obj(*m, GFP_ATOMIC);
 			if (!m)
 				continue;
 			memcpy(m->addr, ha->addr, ETH_ALEN);

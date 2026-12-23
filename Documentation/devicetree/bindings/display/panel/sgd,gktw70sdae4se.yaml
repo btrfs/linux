@@ -38,11 +38,6 @@ properties:
   height-mm:
     const: 86
 
-  panel-timing: true
-  port: true
-
-additionalProperties: false
-
 required:
   - compatible
   - port
@@ -50,6 +45,8 @@ required:
   - width-mm
   - height-mm
   - panel-timing
+
+unevaluatedProperties: false
 
 examples:
   - |+

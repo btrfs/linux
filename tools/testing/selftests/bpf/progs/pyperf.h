@@ -1,7 +1,6 @@
 // SPDX-License-Identifier: GPL-2.0
 // Copyright (c) 2019 Facebook
 #include <linux/sched.h>
-#include <linux/ptrace.h>
 #include <stdint.h>
 #include <stddef.h>
 #include <stdbool.h>
@@ -85,9 +84,11 @@ static void *get_thread_state(void *tls_base, PidData *pidData)
 	return thread_state;
 }
 
-static __always_inline bool get_frame_data(void *frame_ptr, PidData *pidData,
-					   FrameData *frame, Symbol *symbol)
+__weak bool __get_frame_data(long frame_ptr_, PidData *pidData __arg_nonnull,
+			     FrameData *frame __arg_nonnull, Symbol *symbol __arg_nonnull)
 {
+	void *frame_ptr = (void *)frame_ptr_;
+
 	// read data from PyFrameObject
 	bpf_probe_read_user(&frame->f_back,
 			    sizeof(frame->f_back),
@@ -117,6 +118,12 @@ static __always_inline bool get_frame_data(void *frame_ptr, PidData *pidData,
 					frame->co_name +
 					pidData->offsets.String_data);
 	return true;
+}
+
+static __always_inline bool get_frame_data(void *frame_ptr, PidData *pidData,
+					   FrameData *frame, Symbol *symbol)
+{
+	return __get_frame_data((long)frame_ptr, pidData, frame, symbol);
 }
 
 struct {
@@ -312,21 +319,25 @@ int __on_event(struct bpf_raw_tracepoint_args *ctx)
 #else /* !USE_ITER */
 		for (int i = 0; i < STACK_MAX_LEN; ++i) {
 #endif
-			if (frame_ptr && get_frame_data(frame_ptr, pidData, &frame, &sym)) {
-				int32_t new_symbol_id = *symbol_counter * 64 + cur_cpu;
-				int32_t *symbol_id = bpf_map_lookup_elem(&symbolmap, &sym);
-				if (!symbol_id) {
-					bpf_map_update_elem(&symbolmap, &sym, &zero, 0);
-					symbol_id = bpf_map_lookup_elem(&symbolmap, &sym);
-					if (!symbol_id)
-						return 0;
-				}
-				if (*symbol_id == new_symbol_id)
-					(*symbol_counter)++;
-				event->stack[i] = *symbol_id;
-				event->stack_len = i + 1;
-				frame_ptr = frame.f_back;
+			int32_t new_symbol_id, *symbol_id;
+
+			/* stop at the end of the stack or at an unreadable frame */
+			if (!frame_ptr || !get_frame_data(frame_ptr, pidData, &frame, &sym))
+				break;
+
+			new_symbol_id = *symbol_counter * 64 + cur_cpu;
+			symbol_id = bpf_map_lookup_elem(&symbolmap, &sym);
+			if (!symbol_id) {
+				bpf_map_update_elem(&symbolmap, &sym, &zero, 0);
+				symbol_id = bpf_map_lookup_elem(&symbolmap, &sym);
+				if (!symbol_id)
+					return 0;
 			}
+			if (*symbol_id == new_symbol_id)
+				(*symbol_counter)++;
+			event->stack[i] = *symbol_id;
+			event->stack_len = i + 1;
+			frame_ptr = frame.f_back;
 		}
 #endif /* USE_BPF_LOOP */
 		event->stack_complete = frame_ptr == NULL;

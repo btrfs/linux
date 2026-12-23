@@ -16,6 +16,7 @@
 #include <drm/drm_gem.h>
 #include <drm/drm_gem_framebuffer_helper.h>
 #include <drm/drm_modeset_helper.h>
+#include <drm/drm_print.h>
 
 #include "drm_internal.h"
 
@@ -65,29 +66,6 @@ struct drm_gem_object *drm_gem_fb_get_obj(struct drm_framebuffer *fb,
 }
 EXPORT_SYMBOL_GPL(drm_gem_fb_get_obj);
 
-static int
-drm_gem_fb_init(struct drm_device *dev,
-		 struct drm_framebuffer *fb,
-		 const struct drm_format_info *info,
-		 const struct drm_mode_fb_cmd2 *mode_cmd,
-		 struct drm_gem_object **obj, unsigned int num_planes,
-		 const struct drm_framebuffer_funcs *funcs)
-{
-	unsigned int i;
-	int ret;
-
-	drm_helper_mode_fill_fb_struct(dev, fb, info, mode_cmd);
-
-	for (i = 0; i < num_planes; i++)
-		fb->obj[i] = obj[i];
-
-	ret = drm_framebuffer_init(dev, fb, funcs);
-	if (ret)
-		drm_err(dev, "Failed to init framebuffer: %d\n", ret);
-
-	return ret;
-}
-
 /**
  * drm_gem_fb_destroy - Free GEM backed framebuffer
  * @fb: Framebuffer
@@ -129,6 +107,77 @@ int drm_gem_fb_create_handle(struct drm_framebuffer *fb, struct drm_file *file,
 EXPORT_SYMBOL(drm_gem_fb_create_handle);
 
 /**
+ * drm_gem_fb_prepare() - Prepare a GEM framebuffer before registration
+ * @dev: DRM device
+ * @fb: framebuffer to initialize
+ * @file: DRM file holding the GEM handles
+ * @info: pixel format information
+ * @mode_cmd: framebuffer creation request
+ *
+ * Check the format, modifier and backing object sizes and fill @fb.
+ * On success the caller owns a GEM reference for each plane. It must
+ * release those references if further validation or registration fails.
+ *
+ * Return: Zero on success or a negative error code.
+ */
+int drm_gem_fb_prepare(struct drm_device *dev, struct drm_framebuffer *fb,
+		       struct drm_file *file, const struct drm_format_info *info,
+		       const struct drm_mode_fb_cmd2 *mode_cmd)
+{
+	struct drm_gem_object *objs[DRM_FORMAT_MAX_PLANES];
+	unsigned int i;
+	int ret;
+
+	if (drm_drv_uses_atomic_modeset(dev) &&
+	    !drm_any_plane_has_format(dev, mode_cmd->pixel_format,
+				      mode_cmd->modifier[0])) {
+		drm_dbg_kms(dev, "Unsupported pixel format %p4cc / modifier 0x%llx\n",
+			    &mode_cmd->pixel_format, mode_cmd->modifier[0]);
+		return -EINVAL;
+	}
+
+	for (i = 0; i < info->num_planes; i++) {
+		unsigned int width = drm_format_info_plane_width(info, mode_cmd->width, i);
+		unsigned int height = drm_format_info_plane_height(info, mode_cmd->height, i);
+		unsigned int min_size;
+
+		objs[i] = drm_gem_object_lookup(file, mode_cmd->handles[i]);
+		if (!objs[i]) {
+			drm_dbg_kms(dev, "Failed to lookup GEM object\n");
+			ret = -ENOENT;
+			goto err_gem_object_put;
+		}
+
+		min_size = (height - 1) * mode_cmd->pitches[i]
+			 + drm_format_info_min_pitch(info, i, width)
+			 + mode_cmd->offsets[i];
+
+		if (objs[i]->size < min_size) {
+			drm_dbg_kms(dev,
+				    "GEM object size (%zu) smaller than minimum size (%u) for plane %d\n",
+				    objs[i]->size, min_size, i);
+			drm_gem_object_put(objs[i]);
+			ret = -EINVAL;
+			goto err_gem_object_put;
+		}
+	}
+
+	drm_helper_mode_fill_fb_struct(dev, fb, info, mode_cmd);
+	for (i = 0; i < info->num_planes; i++)
+		fb->obj[i] = objs[i];
+
+	return 0;
+
+err_gem_object_put:
+	while (i > 0) {
+		--i;
+		drm_gem_object_put(objs[i]);
+	}
+	return ret;
+}
+EXPORT_SYMBOL_GPL(drm_gem_fb_prepare);
+
+/**
  * drm_gem_fb_init_with_funcs() - Helper function for implementing
  *				  &drm_mode_config_funcs.fb_create
  *				  callback in cases when the driver
@@ -158,55 +207,20 @@ int drm_gem_fb_init_with_funcs(struct drm_device *dev,
 			       const struct drm_mode_fb_cmd2 *mode_cmd,
 			       const struct drm_framebuffer_funcs *funcs)
 {
-	struct drm_gem_object *objs[DRM_FORMAT_MAX_PLANES];
 	unsigned int i;
 	int ret;
 
-	if (drm_drv_uses_atomic_modeset(dev) &&
-	    !drm_any_plane_has_format(dev, mode_cmd->pixel_format,
-				      mode_cmd->modifier[0])) {
-		drm_dbg_kms(dev, "Unsupported pixel format %p4cc / modifier 0x%llx\n",
-			    &mode_cmd->pixel_format, mode_cmd->modifier[0]);
-		return -EINVAL;
-	}
-
-	for (i = 0; i < info->num_planes; i++) {
-		unsigned int width = mode_cmd->width / (i ? info->hsub : 1);
-		unsigned int height = mode_cmd->height / (i ? info->vsub : 1);
-		unsigned int min_size;
-
-		objs[i] = drm_gem_object_lookup(file, mode_cmd->handles[i]);
-		if (!objs[i]) {
-			drm_dbg_kms(dev, "Failed to lookup GEM object\n");
-			ret = -ENOENT;
-			goto err_gem_object_put;
-		}
-
-		min_size = (height - 1) * mode_cmd->pitches[i]
-			 + drm_format_info_min_pitch(info, i, width)
-			 + mode_cmd->offsets[i];
-
-		if (objs[i]->size < min_size) {
-			drm_dbg_kms(dev,
-				    "GEM object size (%zu) smaller than minimum size (%u) for plane %d\n",
-				    objs[i]->size, min_size, i);
-			drm_gem_object_put(objs[i]);
-			ret = -EINVAL;
-			goto err_gem_object_put;
-		}
-	}
-
-	ret = drm_gem_fb_init(dev, fb, info, mode_cmd, objs, i, funcs);
+	ret = drm_gem_fb_prepare(dev, fb, file, info, mode_cmd);
 	if (ret)
-		goto err_gem_object_put;
+		return ret;
 
-	return 0;
-
-err_gem_object_put:
-	while (i > 0) {
-		--i;
-		drm_gem_object_put(objs[i]);
+	ret = drm_framebuffer_init(dev, fb, funcs);
+	if (ret) {
+		drm_err(dev, "Failed to init framebuffer: %d\n", ret);
+		for (i = 0; i < info->num_planes; i++)
+			drm_gem_object_put(fb->obj[i]);
 	}
+
 	return ret;
 }
 EXPORT_SYMBOL_GPL(drm_gem_fb_init_with_funcs);
@@ -237,7 +251,7 @@ drm_gem_fb_create_with_funcs(struct drm_device *dev, struct drm_file *file,
 	struct drm_framebuffer *fb;
 	int ret;
 
-	fb = kzalloc(sizeof(*fb), GFP_KERNEL);
+	fb = kzalloc_obj(*fb);
 	if (!fb)
 		return ERR_PTR(-ENOMEM);
 
@@ -582,14 +596,13 @@ static int drm_gem_afbc_min_size(struct drm_device *dev,
  *			    struct drm_afbc_framebuffer members
  *
  * @dev: DRM device
- * @afbc_fb: afbc-specific framebuffer
  * @info: pixel format information
  * @mode_cmd: Metadata from the userspace framebuffer creation request
  * @afbc_fb: afbc framebuffer
  *
  * This function can be used by drivers which support afbc to complete
- * the preparation of struct drm_afbc_framebuffer. It must be called after
- * allocating the said struct and calling drm_gem_fb_init_with_funcs().
+ * the preparation of struct drm_afbc_framebuffer. The caller must set
+ * afbc_fb->base.obj[0] to the backing GEM object before calling it.
  * It is caller's responsibility to put afbc_fb->base.obj objects in case
  * the call is unsuccessful.
  *

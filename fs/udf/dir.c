@@ -24,6 +24,7 @@
 
 #include <linux/string.h>
 #include <linux/errno.h>
+#include <linux/filelock.h>
 #include <linux/mm.h>
 #include <linux/slab.h>
 #include <linux/bio.h>
@@ -114,10 +115,8 @@ static int udf_readdir(struct file *file, struct dir_context *ctx)
 			goto out_iter;
 	}
 
-	if (!ret) {
+	if (pos_valid)
 		ctx->pos = (iter.pos >> 2) + 1;
-		pos_valid = true;
-	}
 out_iter:
 	udf_fiiter_release(&iter);
 out:
@@ -156,5 +155,6 @@ const struct file_operations udf_dir_operations = {
 	.read			= generic_read_dir,
 	.iterate_shared		= udf_readdir,
 	.unlocked_ioctl		= udf_ioctl,
-	.fsync			= generic_file_fsync,
+	.fsync			= simple_fsync,
+	.setlease		= generic_setlease,
 };

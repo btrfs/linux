@@ -25,6 +25,7 @@ static void usb6fire_midi_out_handler(struct urb *urb)
 	int ret;
 
 	guard(spinlock_irqsave)(&rt->out_lock);
+	rt->out_urb_active = false;
 
 	if (rt->out) {
 		ret = snd_rawmidi_transmit(rt->out, rt->out_buffer + 4,
@@ -35,10 +36,13 @@ static void usb6fire_midi_out_handler(struct urb *urb)
 			urb->transfer_buffer_length = ret + 4;
 
 			ret = usb_submit_urb(urb, GFP_ATOMIC);
-			if (ret < 0)
+			if (ret < 0) {
+				rt->out = NULL;
 				dev_err(&urb->dev->dev,
 					"midi out urb submit failed: %d\n",
 					ret);
+			} else
+				rt->out_urb_active = true;
 		} else /* no more data to transmit */
 			rt->out = NULL;
 	}
@@ -66,12 +70,20 @@ static void usb6fire_midi_out_trigger(
 		struct snd_rawmidi_substream *alsa_sub, int up)
 {
 	struct midi_runtime *rt = alsa_sub->rmidi->private_data;
-	struct urb *urb = &rt->out_urb;
+	struct urb *urb = rt->out_urb;
 	__s8 ret;
 
 	guard(spinlock_irqsave)(&rt->out_lock);
 	if (up) { /* start transfer */
 		if (rt->out) /* we are already transmitting so just return */
+			return;
+
+		rt->out = alsa_sub;
+		/*
+		 * The urb is still in flight from the previous transmission;
+		 * the completion handler sends the queued data instead.
+		 */
+		if (rt->out_urb_active)
 			return;
 
 		ret = snd_rawmidi_transmit(alsa_sub, rt->out_buffer + 4,
@@ -82,13 +94,15 @@ static void usb6fire_midi_out_trigger(
 			urb->transfer_buffer_length = ret + 4;
 
 			ret = usb_submit_urb(urb, GFP_ATOMIC);
-			if (ret < 0)
+			if (ret < 0) {
+				rt->out = NULL;
 				dev_err(&urb->dev->dev,
 					"midi out urb submit failed: %d\n",
 					ret);
-			else
-				rt->out = alsa_sub;
-		}
+			} else
+				rt->out_urb_active = true;
+		} else
+			rt->out = NULL;
 	} else if (rt->out == alsa_sub)
 		rt->out = NULL;
 }
@@ -137,11 +151,23 @@ static const struct snd_rawmidi_ops in_ops = {
 	.trigger = usb6fire_midi_in_trigger
 };
 
+static void usb6fire_midi_free(struct midi_runtime *rt)
+{
+	if (!rt)
+		return;
+
+	if (rt->chip)
+		rt->chip->midi = NULL;
+
+	usb_free_urb(rt->out_urb);
+	kfree(rt->out_buffer);
+	kfree(rt);
+}
+
 int usb6fire_midi_init(struct sfire_chip *chip)
 {
 	int ret;
-	struct midi_runtime *rt = kzalloc(sizeof(struct midi_runtime),
-			GFP_KERNEL);
+	struct midi_runtime *rt = kzalloc_obj(struct midi_runtime);
 	struct comm_runtime *comm_rt = chip->comm;
 
 	if (!rt)
@@ -149,8 +175,14 @@ int usb6fire_midi_init(struct sfire_chip *chip)
 
 	rt->out_buffer = kzalloc(MIDI_BUFSIZE, GFP_KERNEL);
 	if (!rt->out_buffer) {
-		kfree(rt);
-		return -ENOMEM;
+		ret = -ENOMEM;
+		goto error;
+	}
+
+	rt->out_urb = usb_alloc_urb(0, GFP_KERNEL);
+	if (!rt->out_urb) {
+		ret = -ENOMEM;
+		goto error;
 	}
 
 	rt->chip = chip;
@@ -161,15 +193,13 @@ int usb6fire_midi_init(struct sfire_chip *chip)
 	spin_lock_init(&rt->in_lock);
 	spin_lock_init(&rt->out_lock);
 
-	comm_rt->init_urb(comm_rt, &rt->out_urb, rt->out_buffer, rt,
+	comm_rt->init_urb(comm_rt, rt->out_urb, rt->out_buffer, rt,
 			usb6fire_midi_out_handler);
 
 	ret = snd_rawmidi_new(chip->card, "6FireUSB", 0, 1, 1, &rt->instance);
 	if (ret < 0) {
-		kfree(rt->out_buffer);
-		kfree(rt);
 		dev_err(&chip->dev->dev, "unable to create midi.\n");
-		return ret;
+		goto error;
 	}
 	rt->instance->private_data = rt;
 	strscpy(rt->instance->name, "DMX6FireUSB MIDI");
@@ -183,6 +213,10 @@ int usb6fire_midi_init(struct sfire_chip *chip)
 
 	chip->midi = rt;
 	return 0;
+
+ error:
+	usb6fire_midi_free(rt);
+	return ret;
 }
 
 void usb6fire_midi_abort(struct sfire_chip *chip)
@@ -190,14 +224,10 @@ void usb6fire_midi_abort(struct sfire_chip *chip)
 	struct midi_runtime *rt = chip->midi;
 
 	if (rt)
-		usb_poison_urb(&rt->out_urb);
+		usb_poison_urb(rt->out_urb);
 }
 
 void usb6fire_midi_destroy(struct sfire_chip *chip)
 {
-	struct midi_runtime *rt = chip->midi;
-
-	kfree(rt->out_buffer);
-	kfree(rt);
-	chip->midi = NULL;
+	usb6fire_midi_free(chip->midi);
 }

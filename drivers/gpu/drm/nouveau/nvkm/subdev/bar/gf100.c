@@ -54,7 +54,9 @@ gf100_bar_bar1_init(struct nvkm_bar *base)
 	struct nvkm_device *device = base->subdev.device;
 	struct gf100_bar *bar = gf100_bar(base);
 	const u32 addr = nvkm_memory_addr(bar->bar[1].inst) >> 12;
-	nvkm_wr32(device, 0x001704, 0x80000000 | addr);
+	const u32 aperture = nvkm_memory_aperture(bar->bar[1].inst);
+
+	nvkm_wr32(device, 0x001704, 0x80000000 | (aperture << 28) | addr);
 }
 
 struct nvkm_vmm *
@@ -75,9 +77,11 @@ gf100_bar_bar2_init(struct nvkm_bar *base)
 	struct nvkm_device *device = base->subdev.device;
 	struct gf100_bar *bar = gf100_bar(base);
 	u32 addr = nvkm_memory_addr(bar->bar[0].inst) >> 12;
+	const u32 aperture = nvkm_memory_aperture(bar->bar[0].inst);
+
 	if (bar->bar2_halve)
 		addr |= 0x40000000;
-	nvkm_wr32(device, 0x001714, 0x80000000 | addr);
+	nvkm_wr32(device, 0x001714, 0x80000000 | (aperture << 28) | addr);
 }
 
 static int
@@ -93,7 +97,10 @@ gf100_bar_oneinit_bar(struct gf100_bar *bar, struct gf100_barN *bar_vm,
 	if (ret)
 		return ret;
 
-	bar_len = device->func->resource_size(device, bar_id);
+	if (bar_id == NVKM_BAR2_INST && bar->virtual_bar2_size)
+		bar_len = bar->virtual_bar2_size;
+	else
+		bar_len = device->func->resource_size(device, bar_id);
 	if (!bar_len)
 		return -ENOMEM;
 	if (bar_id == NVKM_BAR2_INST && bar->bar2_halve)
@@ -110,7 +117,7 @@ gf100_bar_oneinit_bar(struct gf100_bar *bar, struct gf100_barN *bar_vm,
 	/*
 	 * Bootstrap page table lookup.
 	 */
-	if (bar_id == NVKM_BAR2_INST) {
+	if (bar_id == NVKM_BAR2_INST && !bar->virtual_bar2_size) {
 		ret = nvkm_vmm_boot(bar_vm->vmm);
 		if (ret)
 			return ret;
@@ -132,6 +139,12 @@ gf100_bar_oneinit(struct nvkm_bar *base)
 		ret = gf100_bar_oneinit_bar(bar, &bar->bar[0], &bar2_lock, NVKM_BAR2_INST);
 		if (ret)
 			return ret;
+
+		if (bar->base.func->bar2.oneinit) {
+			ret = bar->base.func->bar2.oneinit(&bar->base);
+			if (ret)
+				return ret;
+		}
 
 		bar->base.subdev.oneinit = true;
 		nvkm_bar_bar2_init(bar->base.subdev.device);
@@ -165,7 +178,7 @@ gf100_bar_new_(const struct nvkm_bar_func *func, struct nvkm_device *device,
 	       enum nvkm_subdev_type type, int inst, struct nvkm_bar **pbar)
 {
 	struct gf100_bar *bar;
-	if (!(bar = kzalloc(sizeof(*bar), GFP_KERNEL)))
+	if (!(bar = kzalloc_obj(*bar)))
 		return -ENOMEM;
 	nvkm_bar_ctor(func, device, type, inst, &bar->base);
 	bar->bar2_halve = nvkm_boolopt(device->cfgopt, "NvBar2Halve", false);

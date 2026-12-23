@@ -14,7 +14,7 @@
 #include <unistd.h>
 
 #include "pidfd.h"
-#include "../kselftest.h"
+#include "kselftest.h"
 
 static bool timeout;
 
@@ -30,6 +30,9 @@ int main(int argc, char **argv)
 	int nr_iterations = 10000;
 
 	fds.events = POLLIN;
+
+	ksft_print_header();
+	ksft_set_plan(1);
 
 	if (argc > 2)
 		ksft_exit_fail_msg("Unexpected command line argument\n");

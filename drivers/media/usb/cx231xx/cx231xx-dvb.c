@@ -577,8 +577,8 @@ fail_dmxdev:
 fail_dmx:
 	if (dvb->frontend[1])
 		dvb_unregister_frontend(dvb->frontend[1]);
-	dvb_unregister_frontend(dvb->frontend[0]);
 fail_frontend1:
+	dvb_unregister_frontend(dvb->frontend[0]);
 	if (dvb->frontend[1])
 		dvb_frontend_detach(dvb->frontend[1]);
 fail_frontend0:
@@ -627,7 +627,7 @@ static int dvb_init(struct cx231xx *dev)
 		return 0;
 	}
 
-	dvb = kzalloc(sizeof(struct cx231xx_dvb), GFP_KERNEL);
+	dvb = kzalloc_obj(struct cx231xx_dvb);
 
 	if (dvb == NULL) {
 		dev_info(dev->dev,

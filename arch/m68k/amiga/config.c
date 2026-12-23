@@ -39,7 +39,7 @@
 
 #include "amiga.h"
 
-static unsigned long amiga_model;
+static unsigned long amiga_model __initdata;
 
 unsigned long amiga_eclock;
 EXPORT_SYMBOL(amiga_eclock);
@@ -94,9 +94,9 @@ static char *amiga_models[] __initdata = {
 static char amiga_model_name[13] = "Amiga ";
 
 static void amiga_sched_init(void);
-static void amiga_get_model(char *model);
+static void amiga_get_model(char *model, size_t model_size);
 static void amiga_get_hardware_list(struct seq_file *m);
-static void amiga_reset(void);
+static void amiga_reset(void) __noreturn;
 static void amiga_mem_console_write(struct console *co, const char *b,
 				    unsigned int count);
 #ifdef CONFIG_HEARTBEAT
@@ -543,8 +543,6 @@ static u64 amiga_read_clk(struct clocksource *cs)
 	return ticks;
 }
 
-static void amiga_reset(void)  __noreturn;
-
 static void amiga_reset(void)
 {
 	unsigned long jmp_addr040 = virt_to_phys(&&jmp_addr_label040);
@@ -773,9 +771,9 @@ static void amiga_heartbeat(int on)
      *  Amiga specific parts of /proc
      */
 
-static void amiga_get_model(char *model)
+static void amiga_get_model(char *model, size_t model_size)
 {
-	strcpy(model, amiga_model_name);
+	strscpy(model, amiga_model_name, model_size);
 }
 
 

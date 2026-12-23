@@ -95,6 +95,8 @@ struct tc358743_state {
 	struct v4l2_ctrl *detect_tx_5v_ctrl;
 	struct v4l2_ctrl *audio_sampling_rate_ctrl;
 	struct v4l2_ctrl *audio_present_ctrl;
+	struct v4l2_ctrl *audio_sampling_rate_std_ctrl;
+	struct v4l2_ctrl *audio_present_std_ctrl;
 
 	struct delayed_work delayed_work_enable_hotplug;
 
@@ -453,7 +455,7 @@ static void tc358743_enable_edid(struct v4l2_subdev *sd)
 
 	/* Enable hotplug after 143 ms. DDC access to EDID is also enabled when
 	 * hotplug is enabled. See register DDC_CTL */
-	schedule_delayed_work(&state->delayed_work_enable_hotplug, HZ / 7);
+	schedule_delayed_work(&state->delayed_work_enable_hotplug, V4L2_SET_EDID_HPD_LOW_JIFFIES);
 
 	tc358743_enable_interrupts(sd, true);
 	tc358743_s_ctrl_detect_tx_5v(sd);
@@ -589,17 +591,27 @@ static int tc358743_s_ctrl_detect_tx_5v(struct v4l2_subdev *sd)
 static int tc358743_s_ctrl_audio_sampling_rate(struct v4l2_subdev *sd)
 {
 	struct tc358743_state *state = to_state(sd);
+	int rate = get_audio_sampling_rate(sd);
+	int ret;
 
-	return v4l2_ctrl_s_ctrl(state->audio_sampling_rate_ctrl,
-			get_audio_sampling_rate(sd));
+	ret = v4l2_ctrl_s_ctrl(state->audio_sampling_rate_ctrl, rate);
+	if (ret)
+		return ret;
+
+	return v4l2_ctrl_s_ctrl(state->audio_sampling_rate_std_ctrl, rate);
 }
 
 static int tc358743_s_ctrl_audio_present(struct v4l2_subdev *sd)
 {
 	struct tc358743_state *state = to_state(sd);
+	bool present = audio_present(sd);
+	int ret;
 
-	return v4l2_ctrl_s_ctrl(state->audio_present_ctrl,
-			audio_present(sd));
+	ret = v4l2_ctrl_s_ctrl(state->audio_present_ctrl, present);
+	if (ret)
+		return ret;
+
+	return v4l2_ctrl_s_ctrl(state->audio_present_std_ctrl, present);
 }
 
 static int tc358743_update_controls(struct v4l2_subdev *sd)
@@ -1373,7 +1385,8 @@ static int tc358743_log_status(struct v4l2_subdev *sd)
 	static const char * const input_color_space[] = {
 		"RGB", "YCbCr 601", "opRGB", "YCbCr 709", "NA (4)",
 		"xvYCC 601", "NA(6)", "xvYCC 709", "NA(8)", "sYCC601",
-		"NA(10)", "NA(11)", "NA(12)", "opYCC 601"};
+		"NA(10)", "NA(11)", "NA(12)", "opYCC 601", "NA(14)",
+		"NA(15)"};
 
 	v4l2_info(sd, "-----Chip status-----\n");
 	v4l2_info(sd, "Chip ID: 0x%02x\n",
@@ -1816,6 +1829,7 @@ static int tc358743_get_fmt(struct v4l2_subdev *sd,
 }
 
 static int tc358743_set_fmt(struct v4l2_subdev *sd,
+		const struct v4l2_subdev_client_info *ci,
 		struct v4l2_subdev_state *sd_state,
 		struct v4l2_subdev_format *format)
 {
@@ -2183,8 +2197,7 @@ static int tc358743_probe(struct i2c_client *client)
 	v4l_dbg(1, debug, client, "chip found @ 0x%x (%s)\n",
 		client->addr << 1, client->adapter->name);
 
-	state = devm_kzalloc(&client->dev, sizeof(struct tc358743_state),
-			GFP_KERNEL);
+	state = devm_kzalloc_obj(&client->dev, struct tc358743_state);
 	if (!state)
 		return -ENOMEM;
 
@@ -2215,10 +2228,19 @@ static int tc358743_probe(struct i2c_client *client)
 	}
 
 	/* control handlers */
-	v4l2_ctrl_handler_init(&state->hdl, 3);
+	v4l2_ctrl_handler_init(&state->hdl, 5);
 
 	state->detect_tx_5v_ctrl = v4l2_ctrl_new_std(&state->hdl, NULL,
 			V4L2_CID_DV_RX_POWER_PRESENT, 0, 1, 0, 0);
+
+	state->audio_sampling_rate_std_ctrl =
+		v4l2_ctrl_new_std(&state->hdl, NULL,
+				  V4L2_CID_DV_RX_AUDIO_SAMPLING_RATE,
+				  0, 768000, 1, 0);
+
+	state->audio_present_std_ctrl =
+		v4l2_ctrl_new_std(&state->hdl, NULL,
+				  V4L2_CID_DV_RX_AUDIO_PRESENT, 0, 1, 1, 0);
 
 	/* custom controls */
 	state->audio_sampling_rate_ctrl = v4l2_ctrl_new_custom(&state->hdl,
@@ -2273,11 +2295,10 @@ static int tc358743_probe(struct i2c_client *client)
 	tc358743_init_interrupts(sd);
 
 	if (state->i2c_client->irq) {
-		err = devm_request_threaded_irq(&client->dev,
-						state->i2c_client->irq,
-						NULL, tc358743_irq_handler,
-						IRQF_TRIGGER_HIGH | IRQF_ONESHOT,
-						"tc358743", state);
+		err = request_threaded_irq(state->i2c_client->irq, NULL,
+					   tc358743_irq_handler,
+					   IRQF_TRIGGER_HIGH | IRQF_ONESHOT,
+					   "tc358743", state);
 		if (err)
 			goto err_work_queues;
 	} else {
@@ -2292,6 +2313,8 @@ static int tc358743_probe(struct i2c_client *client)
 	err = cec_register_adapter(state->cec_adap, &client->dev);
 	if (err < 0) {
 		pr_err("%s: failed to register the cec device\n", __func__);
+		if (state->i2c_client->irq)
+			free_irq(state->i2c_client->irq, state);
 		cec_delete_adapter(state->cec_adap);
 		state->cec_adap = NULL;
 		goto err_work_queues;
@@ -2302,11 +2325,11 @@ static int tc358743_probe(struct i2c_client *client)
 
 	err = v4l2_ctrl_handler_setup(sd->ctrl_handler);
 	if (err)
-		goto err_work_queues;
+		goto err_free_irq;
 
 	err = v4l2_async_register_subdev(sd);
 	if (err < 0)
-		goto err_work_queues;
+		goto err_free_irq;
 
 	i2c_wr8(sd, TYP_ACP_SET, packet_type);
 	i2c_wr8(sd, PK_AUTO_CLR, 0xff);
@@ -2323,6 +2346,9 @@ static int tc358743_probe(struct i2c_client *client)
 
 	return 0;
 
+err_free_irq:
+	if (state->i2c_client->irq)
+		free_irq(state->i2c_client->irq, state);
 err_work_queues:
 	cec_unregister_adapter(state->cec_adap);
 	if (!state->i2c_client->irq) {
@@ -2342,7 +2368,9 @@ static void tc358743_remove(struct i2c_client *client)
 	struct v4l2_subdev *sd = i2c_get_clientdata(client);
 	struct tc358743_state *state = to_state(sd);
 
-	if (!state->i2c_client->irq) {
+	if (state->i2c_client->irq) {
+		free_irq(state->i2c_client->irq, state);
+	} else {
 		timer_delete_sync(&state->timer);
 		flush_work(&state->work_i2c_poll);
 	}
@@ -2358,8 +2386,8 @@ static void tc358743_remove(struct i2c_client *client)
 }
 
 static const struct i2c_device_id tc358743_id[] = {
-	{ "tc358743" },
-	{}
+	{ .name = "tc358743" },
+	{ }
 };
 
 MODULE_DEVICE_TABLE(i2c, tc358743_id);

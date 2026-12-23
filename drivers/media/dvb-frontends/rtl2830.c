@@ -612,10 +612,7 @@ static int rtl2830_pid_filter(struct dvb_frontend *fe, u8 index, u16 pid, int on
 	if (pid > 0x1fff || index >= 32)
 		return 0;
 
-	if (onoff)
-		set_bit(index, &dev->filters);
-	else
-		clear_bit(index, &dev->filters);
+	assign_bit(index, &dev->filters, onoff);
 
 	/* enable / disable PIDs */
 	buf[0] = (dev->filters >>  0) & 0xff;
@@ -807,7 +804,7 @@ static int rtl2830_probe(struct i2c_client *client)
 	}
 
 	/* allocate memory for the internal state */
-	dev = kzalloc(sizeof(*dev), GFP_KERNEL);
+	dev = kzalloc_obj(*dev);
 	if (dev == NULL) {
 		ret = -ENOMEM;
 		goto err;
@@ -876,8 +873,8 @@ static void rtl2830_remove(struct i2c_client *client)
 }
 
 static const struct i2c_device_id rtl2830_id_table[] = {
-	{ "rtl2830" },
-	{}
+	{ .name = "rtl2830" },
+	{ }
 };
 MODULE_DEVICE_TABLE(i2c, rtl2830_id_table);
 

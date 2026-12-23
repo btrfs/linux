@@ -4,7 +4,7 @@
  * Copyright (c) 2013 Red Hat, Inc.
  * All Rights Reserved.
  */
-#include "xfs.h"
+#include "xfs_platform.h"
 #include "xfs_fs.h"
 #include "xfs_shared.h"
 #include "xfs_format.h"
@@ -65,8 +65,10 @@ xfs_dir2_sf_getdents(
 	/*
 	 * If the block number in the offset is out of range, we're done.
 	 */
-	if (xfs_dir2_dataptr_to_db(geo, ctx->pos) > geo->datablk)
+	if (xfs_dir2_dataptr_to_db(geo, ctx->pos) > geo->datablk) {
+		ctx->eof = true;
 		return 0;
+	}
 
 	/*
 	 * Precalculate offsets for "." and ".." as we will always need them.
@@ -84,7 +86,7 @@ xfs_dir2_sf_getdents(
 	 */
 	if (ctx->pos <= dot_offset) {
 		ctx->pos = dot_offset & 0x7fffffff;
-		if (!dir_emit(ctx, ".", 1, dp->i_ino, DT_DIR))
+		if (!dir_emit(ctx, ".", 1, I_INO(dp), DT_DIR))
 			return 0;
 	}
 
@@ -130,6 +132,7 @@ xfs_dir2_sf_getdents(
 
 	ctx->pos = xfs_dir2_db_off_to_dataptr(geo, geo->datablk + 1, 0) &
 								0x7fffffff;
+	ctx->eof = true;
 	return 0;
 }
 
@@ -154,8 +157,10 @@ xfs_dir2_block_getdents(
 	/*
 	 * If the block number in the offset is out of range, we're done.
 	 */
-	if (xfs_dir2_dataptr_to_db(geo, ctx->pos) > geo->datablk)
+	if (xfs_dir2_dataptr_to_db(geo, ctx->pos) > geo->datablk) {
+		ctx->eof = true;
 		return 0;
+	}
 
 	error = xfs_dir3_block_read(args->trans, dp, args->owner, &bp);
 	if (error)
@@ -229,6 +234,7 @@ xfs_dir2_block_getdents(
 	 */
 	ctx->pos = xfs_dir2_db_off_to_dataptr(geo, geo->datablk + 1, 0) &
 								0x7fffffff;
+	ctx->eof = true;
 out_rele:
 	xfs_trans_brelse(args->trans, bp);
 	return error;
@@ -368,8 +374,10 @@ xfs_dir2_leaf_getdents(
 	 * If the offset is at or past the largest allowed value,
 	 * give up right away.
 	 */
-	if (ctx->pos >= XFS_DIR2_MAX_DATAPTR)
+	if (ctx->pos >= XFS_DIR2_MAX_DATAPTR) {
+		ctx->eof = true;
 		return 0;
+	}
 
 	/*
 	 * Inside the loop we keep the main offset value as a byte offset
@@ -487,6 +495,9 @@ xfs_dir2_leaf_getdents(
 		bufsize = bufsize > length ? bufsize - length : 0;
 	}
 
+	/* Only a full buffer stops with a block and short of the end. */
+	ctx->eof = !error && (!bp || curoff >= XFS_DIR2_LEAF_OFFSET);
+
 	/*
 	 * All done.  Set output offset value to current offset.
 	 */
@@ -532,7 +543,7 @@ xfs_readdir(
 	args.dp = dp;
 	args.geo = dp->i_mount->m_dir_geo;
 	args.trans = tp;
-	args.owner = dp->i_ino;
+	args.owner = I_INO(dp);
 
 	if (dp->i_df.if_format == XFS_DINODE_FMT_LOCAL)
 		return xfs_dir2_sf_getdents(&args, ctx);

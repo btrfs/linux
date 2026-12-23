@@ -10,6 +10,7 @@
  * https://www.gnu.org/copyleft/gpl.html
  */
 
+#include <linux/device/devres.h>
 #include <linux/module.h>
 #include <linux/of_platform.h>
 #include <linux/clk.h>
@@ -123,6 +124,11 @@ static const char *name[][3] = {
 	{"SAI-Playback", "SAI-Playback", "AUDMIX-Capture-0"},
 };
 
+static void imx_audmix_put_node(void *data)
+{
+	of_node_put(data);
+}
+
 static int imx_audmix_probe(struct platform_device *pdev)
 {
 	struct device_node *np = pdev->dev.of_node;
@@ -162,28 +168,28 @@ static int imx_audmix_probe(struct platform_device *pdev)
 		return -EINVAL;
 	}
 
-	priv = devm_kzalloc(&pdev->dev, sizeof(*priv), GFP_KERNEL);
+	priv = devm_kzalloc_obj(&pdev->dev, *priv);
 	if (!priv)
 		return -ENOMEM;
 
 	num_dai += 1;
 	priv->num_dai = 2 * num_dai;
-	priv->dai = devm_kcalloc(&pdev->dev, priv->num_dai,
-				 sizeof(struct snd_soc_dai_link), GFP_KERNEL);
+	priv->dai = devm_kzalloc_objs(&pdev->dev, struct snd_soc_dai_link,
+				      priv->num_dai);
 	if (!priv->dai)
 		return -ENOMEM;
 
 	priv->num_dai_conf = num_dai;
-	priv->dai_conf = devm_kcalloc(&pdev->dev, priv->num_dai_conf,
-				      sizeof(struct snd_soc_codec_conf),
-				      GFP_KERNEL);
+	priv->dai_conf = devm_kzalloc_objs(&pdev->dev,
+					   struct snd_soc_codec_conf,
+					   priv->num_dai_conf);
 	if (!priv->dai_conf)
 		return -ENOMEM;
 
 	priv->num_dapm_routes = num_dai;
-	priv->dapm_routes = devm_kcalloc(&pdev->dev, priv->num_dapm_routes,
-					 sizeof(struct snd_soc_dapm_route),
-					 GFP_KERNEL);
+	priv->dapm_routes = devm_kzalloc_objs(&pdev->dev,
+					      struct snd_soc_dapm_route,
+					      priv->num_dapm_routes);
 	if (!priv->dapm_routes)
 		return -ENOMEM;
 
@@ -191,7 +197,7 @@ static int imx_audmix_probe(struct platform_device *pdev)
 		struct snd_soc_dai_link_component *dlc;
 
 		/* for CPU x 2 */
-		dlc = devm_kcalloc(&pdev->dev, 2, sizeof(*dlc), GFP_KERNEL);
+		dlc = devm_kzalloc_objs(&pdev->dev, *dlc, 2);
 		if (!dlc)
 			return -ENOMEM;
 
@@ -205,6 +211,11 @@ static int imx_audmix_probe(struct platform_device *pdev)
 			dev_err(&pdev->dev, "of_parse_phandle_with_args failed\n");
 			return ret;
 		}
+
+		ret = devm_add_action_or_reset(&pdev->dev, imx_audmix_put_node,
+					       args.np);
+		if (ret)
+			return ret;
 
 		cpu_pdev = of_find_device_by_node(args.np);
 		if (!cpu_pdev) {

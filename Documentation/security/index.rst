@@ -8,6 +8,7 @@ Security Documentation
    credentials
    snp-tdx-threat-model
    IMA-templates
+   IMA-export-delete
    keys/index
    lsm
    lsm-development
@@ -16,7 +17,6 @@ Security Documentation
    self-protection
    siphash
    tpm/index
-   digsig
    landlock
    secrets/index
    ipe

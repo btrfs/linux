@@ -25,6 +25,7 @@
 #include <linux/dma-mapping.h>
 #include <linux/dmaengine.h>
 #include <linux/dma/mxs-dma.h>
+#include <linux/units.h>
 
 #define DRIVER_NAME "mxs-i2c"
 
@@ -108,6 +109,14 @@ enum mxs_i2c_devtype {
  * @cmd_complete: completion object for transaction wait
  * @cmd_err: error code for last transaction
  * @adapter: i2c subsystem adapter node
+ * @timing0: I2C TIMING0 register value
+ * @timing1: I2C TIMING1 register value
+ * @timing2: I2C TIMING2 register value
+ * @dmach: DMA channel
+ * @pio_data: PIO data for DMA
+ * @addr_data: address data for DMA
+ * @sg_io: scatterlist for I/O
+ * @dma_read: flag indicating DMA read
  */
 struct mxs_i2c_dev {
 	struct device *dev;
@@ -166,7 +175,6 @@ static void mxs_i2c_dma_irq_callback(void *param)
 	struct mxs_i2c_dev *i2c = param;
 
 	complete(&i2c->cmd_complete);
-	mxs_i2c_dma_finish(i2c);
 }
 
 static int mxs_i2c_dma_setup_xfer(struct i2c_adapter *adap,
@@ -275,8 +283,7 @@ static int mxs_i2c_dma_setup_xfer(struct i2c_adapter *adap,
 	 * The last descriptor must have this callback,
 	 * to finish the DMA transaction.
 	 */
-	desc->callback = mxs_i2c_dma_irq_callback;
-	desc->callback_param = i2c;
+	dmaengine_desc_set_callback(desc, mxs_i2c_dma_irq_callback, NULL, i2c);
 
 	/* Start the transfer. */
 	dmaengine_submit(desc);
@@ -601,11 +608,14 @@ static int mxs_i2c_xfer_msg(struct i2c_adapter *adap, struct i2c_msg *msg,
 
 		time_left = wait_for_completion_timeout(&i2c->cmd_complete,
 						msecs_to_jiffies(1000));
-		i2c_put_dma_safe_msg_buf(dma_buf, msg, true);
+		if (!time_left)
+			dmaengine_terminate_sync(i2c->dmach);
+
+		mxs_i2c_dma_finish(i2c);
+		ret = i2c->cmd_err;
+		i2c_put_dma_safe_msg_buf(dma_buf, msg, time_left && !ret);
 		if (!time_left)
 			goto timeout;
-
-		ret = i2c->cmd_err;
 	}
 
 	if (ret == -ENXIO) {
@@ -637,7 +647,6 @@ static int mxs_i2c_xfer_msg(struct i2c_adapter *adap, struct i2c_msg *msg,
 
 timeout:
 	dev_dbg(i2c->dev, "Timeout!\n");
-	mxs_i2c_dma_finish(i2c);
 	ret = mxs_i2c_reset(i2c);
 	if (ret)
 		return ret;
@@ -698,7 +707,7 @@ static const struct i2c_adapter_quirks mxs_i2c_quirks = {
 static void mxs_i2c_derive_timing(struct mxs_i2c_dev *i2c, uint32_t speed)
 {
 	/* The I2C block clock runs at 24MHz */
-	const uint32_t clk = 24000000;
+	const uint32_t clk = 24 * HZ_PER_MHZ;
 	uint32_t divider;
 	uint16_t high_count, low_count, rcv_count, xmit_count;
 	uint32_t bus_free, leadin;
@@ -713,9 +722,9 @@ static void mxs_i2c_derive_timing(struct mxs_i2c_dev *i2c, uint32_t speed)
 		 */
 		divider = 25;
 		dev_warn(dev,
-			"Speed too high (%u.%03u kHz), using %u.%03u kHz\n",
-			speed / 1000, speed % 1000,
-			clk / divider / 1000, clk / divider % 1000);
+			"Speed too high (%lu.%03lu kHz), using %lu.%03lu kHz\n",
+			speed / HZ_PER_KHZ, speed % HZ_PER_KHZ,
+			clk / divider / HZ_PER_KHZ, clk / divider % HZ_PER_KHZ);
 	} else if (divider > 1897) {
 		/*
 		 * limit the divider, so that max(low_count, high_count)
@@ -723,9 +732,9 @@ static void mxs_i2c_derive_timing(struct mxs_i2c_dev *i2c, uint32_t speed)
 		 */
 		divider = 1897;
 		dev_warn(dev,
-			"Speed too low (%u.%03u kHz), using %u.%03u kHz\n",
-			speed / 1000, speed % 1000,
-			clk / divider / 1000, clk / divider % 1000);
+			"Speed too low (%lu.%03lu kHz), using %lu.%03lu kHz\n",
+			speed / HZ_PER_KHZ, speed % HZ_PER_KHZ,
+			clk / divider / HZ_PER_KHZ, clk / divider % HZ_PER_KHZ);
 	}
 
 	/*
@@ -746,14 +755,14 @@ static void mxs_i2c_derive_timing(struct mxs_i2c_dev *i2c, uint32_t speed)
 		/* fast mode */
 		low_count = DIV_ROUND_CLOSEST(divider * 13, (13 + 6));
 		high_count = DIV_ROUND_CLOSEST(divider * 6, (13 + 6));
-		leadin = DIV_ROUND_UP(600 * (clk / 1000000), 1000);
-		bus_free = DIV_ROUND_UP(1300 * (clk / 1000000), 1000);
+		leadin = DIV_ROUND_UP(600 * (clk / HZ_PER_MHZ), 1000);
+		bus_free = DIV_ROUND_UP(1300 * (clk / HZ_PER_MHZ), 1000);
 	} else {
 		/* normal mode */
 		low_count = DIV_ROUND_CLOSEST(divider * 47, (47 + 40));
 		high_count = DIV_ROUND_CLOSEST(divider * 40, (47 + 40));
-		leadin = DIV_ROUND_UP(4700 * (clk / 1000000), 1000);
-		bus_free = DIV_ROUND_UP(4700 * (clk / 1000000), 1000);
+		leadin = DIV_ROUND_UP(4700 * (clk / HZ_PER_MHZ), 1000);
+		bus_free = DIV_ROUND_UP(4700 * (clk / HZ_PER_MHZ), 1000);
 	}
 	rcv_count = high_count * 3 / 8;
 	xmit_count = low_count * 3 / 8;
@@ -802,7 +811,7 @@ static int mxs_i2c_probe(struct platform_device *pdev)
 	struct i2c_adapter *adap;
 	int err, irq;
 
-	i2c = devm_kzalloc(dev, sizeof(*i2c), GFP_KERNEL);
+	i2c = devm_kzalloc_obj(dev, *i2c);
 	if (!i2c)
 		return -ENOMEM;
 
@@ -831,7 +840,7 @@ static int mxs_i2c_probe(struct platform_device *pdev)
 	}
 
 	/* Setup the DMA */
-	i2c->dmach = dma_request_chan(dev, "rx-tx");
+	i2c->dmach = devm_dma_request_chan(dev, "rx-tx");
 	if (IS_ERR(i2c->dmach)) {
 		return dev_err_probe(dev, PTR_ERR(i2c->dmach),
 				     "Failed to request dma\n");
@@ -868,9 +877,6 @@ static void mxs_i2c_remove(struct platform_device *pdev)
 	struct mxs_i2c_dev *i2c = platform_get_drvdata(pdev);
 
 	i2c_del_adapter(&i2c->adapter);
-
-	if (i2c->dmach)
-		dma_release_channel(i2c->dmach);
 
 	writel(MXS_I2C_CTRL0_SFTRST, i2c->regs + MXS_I2C_CTRL0_SET);
 }

@@ -7,7 +7,6 @@
  */
 #include <linux/gpio/consumer.h>
 #include <linux/kernel.h>
-#include <linux/mod_devicetable.h>
 #include <linux/module.h>
 #include <linux/platform_device.h>
 #include <linux/property.h>
@@ -216,6 +215,23 @@ static void spi_gpio_set_mosi_idle(struct spi_device *spi)
 				 !!(spi->mode & SPI_MOSI_IDLE_HIGH));
 }
 
+static int spi_gpio_prepare_message(struct spi_controller *host,
+				    struct spi_message *msg)
+{
+	struct spi_gpio *spi_gpio = spi_to_spi_gpio(msg->spi);
+
+	/*
+	 * The core asserts a GPIO chip select before it calls
+	 * spi_gpio_chipselect(), which moves SCK to the idle level of the
+	 * mode. Do it here instead, before the device is selected: with
+	 * SCK low, a CPOL=1 device sees a rising edge while selected and
+	 * shifts in one bit too many.
+	 */
+	gpiod_set_value_cansleep(spi_gpio->sck, !!(msg->spi->mode & SPI_CPOL));
+
+	return 0;
+}
+
 static int spi_gpio_setup(struct spi_device *spi)
 {
 	struct gpio_desc	*cs;
@@ -321,9 +337,8 @@ static int spi_gpio_probe_pdata(struct platform_device *pdev,
 		return 0;
 
 	host->num_chipselect = pdata->num_chipselect;
-	spi_gpio->cs_gpios = devm_kcalloc(dev, host->num_chipselect,
-					  sizeof(*spi_gpio->cs_gpios),
-					  GFP_KERNEL);
+	spi_gpio->cs_gpios = devm_kzalloc_objs(dev, *spi_gpio->cs_gpios,
+					       host->num_chipselect);
 	if (!spi_gpio->cs_gpios)
 		return -ENOMEM;
 
@@ -351,7 +366,6 @@ static int spi_gpio_probe(struct platform_device *pdev)
 		return -ENOMEM;
 
 	if (fwnode) {
-		device_set_node(&host->dev, fwnode);
 		host->use_gpio_descriptors = true;
 	} else {
 		status = spi_gpio_probe_pdata(pdev, host);
@@ -381,6 +395,7 @@ static int spi_gpio_probe(struct platform_device *pdev)
 
 	host->bus_num = pdev->id;
 	host->setup = spi_gpio_setup;
+	host->prepare_message = spi_gpio_prepare_message;
 	host->cleanup = spi_gpio_cleanup;
 
 	bb = &spi_gpio->bitbang;

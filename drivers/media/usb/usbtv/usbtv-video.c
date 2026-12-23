@@ -865,7 +865,7 @@ error:
 		dev_warn(usbtv->dev, "Failed to submit a control request.\n");
 
 	kfree(data);
-	return ret;
+	return ret < 0 ? ret : 0;
 }
 
 static const struct v4l2_ctrl_ops usbtv_ctrl_ops = {
@@ -949,13 +949,11 @@ int usbtv_video_init(struct usbtv *usbtv)
 	ret = video_register_device(&usbtv->vdev, VFL_TYPE_VIDEO, -1);
 	if (ret < 0) {
 		dev_warn(usbtv->dev, "Could not register video device\n");
-		goto vdev_fail;
+		return ret;
 	}
 
 	return 0;
 
-vdev_fail:
-	v4l2_device_unregister(&usbtv->v4l2_dev);
 v4l2_fail:
 ctrl_fail:
 	v4l2_ctrl_handler_free(&usbtv->ctrl);
@@ -966,7 +964,8 @@ ctrl_fail:
 void usbtv_video_free(struct usbtv *usbtv)
 {
 	vb2_video_unregister_device(&usbtv->vdev);
-	v4l2_device_disconnect(&usbtv->v4l2_dev);
 
-	v4l2_device_put(&usbtv->v4l2_dev);
+	mutex_lock(&usbtv->v4l2_lock);
+	usbtv->udev = NULL;
+	mutex_unlock(&usbtv->v4l2_lock);
 }

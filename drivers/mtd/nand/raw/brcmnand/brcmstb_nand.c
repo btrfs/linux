@@ -5,14 +5,13 @@
 
 #include <linux/device.h>
 #include <linux/module.h>
-#include <linux/mod_devicetable.h>
 #include <linux/platform_device.h>
 
 #include "brcmnand.h"
 
 static const struct of_device_id brcmstb_nand_of_match[] = {
 	{ .compatible = "brcm,brcmnand" },
-	{},
+	{ }
 };
 MODULE_DEVICE_TABLE(of, brcmstb_nand_of_match);
 

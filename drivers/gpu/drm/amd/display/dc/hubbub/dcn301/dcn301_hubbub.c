@@ -65,6 +65,7 @@ static const struct hubbub_funcs hubbub301_funcs = {
 	.force_pstate_change_control = hubbub3_force_pstate_change_control,
 	.init_watermarks = hubbub3_init_watermarks,
 	.hubbub_read_state = hubbub2_read_state,
+	.global_timer_enable = dcn10_hubbub_global_timer_enable,
 };
 
 void hubbub301_construct(struct dcn20_hubbub *hubbub3,
@@ -74,6 +75,8 @@ void hubbub301_construct(struct dcn20_hubbub *hubbub3,
 	const struct dcn_hubbub_mask *hubbub_mask)
 {
 	hubbub3->base.ctx = ctx;
+
+	hubbub3->base.inst = 0;
 	hubbub3->base.funcs = &hubbub301_funcs;
 	hubbub3->regs = hubbub_regs;
 	hubbub3->shifts = hubbub_shift;

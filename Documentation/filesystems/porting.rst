@@ -1,6 +1,8 @@
-====================
-Changes since 2.5.0:
-====================
+=============================
+Filesystems API Porting Guide
+=============================
+
+This document details changes to the filesystem subsystem.
 
 ---
 
@@ -211,7 +213,7 @@ test and set for you.
 e.g.::
 
 	inode = iget_locked(sb, ino);
-	if (inode->i_state & I_NEW) {
+	if (inode_state_read_once(inode) & I_NEW) {
 		err = read_inode_from_disk(inode);
 		if (err < 0) {
 			iget_failed(inode);
@@ -348,7 +350,7 @@ simply of return 1.  Note that all actual eviction work is done by caller after
 As before, clear_inode() must be called exactly once on each call of
 ->evict_inode() (as it used to be for each call of ->delete_inode()).  Unlike
 before, if you are using inode-associated metadata buffers (i.e.
-mark_buffer_dirty_inode()), it's your responsibility to call
+mmb_mark_buffer_dirty()), it's your responsibility to call
 invalidate_inode_buffers() before clear_inode().
 
 NOTE: checking i_nlink in the beginning of ->write_inode() and bailing out
@@ -448,11 +450,8 @@ a file off.
 
 **mandatory**
 
-->get_sb() is gone.  Switch to use of ->mount().  Typically it's just
-a matter of switching from calling ``get_sb_``... to ``mount_``... and changing
-the function type.  If you were doing it manually, just switch from setting
-->mnt_root to some pointer to returning that pointer.  On errors return
-ERR_PTR(...).
+->get_sb() and ->mount() are gone. Switch to using the new mount API. See
+Documentation/filesystems/mount_api.rst for more details.
 
 ---
 
@@ -676,7 +675,7 @@ watch out, since that shortcut is no longer valid.
 they used to - they just take it exclusive.  However, ->lookup() may be
 called with parent locked shared.  Its instances must not
 
-	* use d_instantiate) and d_rehash() separately - use d_add() or
+	* use d_instantiate() and d_rehash() separately - use d_add() or
 	  d_splice_alias() instead.
 	* use d_rehash() alone - call d_add(new_dentry, NULL) instead.
 	* in the unlikely case when (read-only) access to filesystem
@@ -1176,7 +1175,7 @@ these conditions don't require explicit checks:
  - if LOOKUP_CREATE is NOT given, then the dentry won't be negative,
    ERR_PTR(-ENOENT) is returned instead
  - if LOOKUP_EXCL IS given, then the dentry won't be positive,
-   ERR_PTR(-EEXIST) is rreturned instread
+   ERR_PTR(-EEXIST) is returned instead
 
 LOOKUP_EXCL now means "target must not exist".  It can be combined with
 LOOK_CREATE or LOOKUP_RENAME_TARGET.
@@ -1206,16 +1205,16 @@ will fail-safe.
 
 ---
 
-** mandatory**
+**mandatory**
 
 lookup_one(), lookup_one_unlocked(), lookup_one_positive_unlocked() now
 take a qstr instead of a name and len.  These, not the "one_len"
 versions, should be used whenever accessing a filesystem from outside
-that filesysmtem, through a mount point - which will have a mnt_idmap.
+that filesystem, through a mount point - which will have a mnt_idmap.
 
 ---
 
-** mandatory**
+**mandatory**
 
 Functions try_lookup_one_len(), lookup_one_len(),
 lookup_one_len_unlocked() and lookup_positive_unlocked() have been
@@ -1232,7 +1231,7 @@ already been performed such as after vfs_path_parent_lookup()
 
 ---
 
-** mandatory**
+**mandatory**
 
 d_hash_and_lookup() is no longer exported or available outside the VFS.
 Use try_lookup_noperm() instead.  This adds name validation and takes
@@ -1286,6 +1285,11 @@ The vm_area_desc provides the minimum required information for a filesystem
 to initialise state upon memory mapping of a file-backed region, and output
 parameters for the file system to set this state.
 
+In nearly all cases, this is all that is required for a filesystem. However, if
+a filesystem needs to perform an operation such a pre-population of page tables,
+then that action can be specified in the vm_area_desc->action field, which can
+be configured using the mmap_action_*() helpers.
+
 ---
 
 **mandatory**
@@ -1295,7 +1299,6 @@ Several functions are renamed:
 -  kern_path_locked -> start_removing_path
 -  kern_path_create -> start_creating_path
 -  user_path_create -> start_creating_user_path
--  user_path_locked_at -> start_removing_user_path_at
 -  done_path_create -> end_creating_path
 
 ---
@@ -1309,3 +1312,247 @@ a different length, use
 	vfs_parse_fs_qstr(fc, key, &QSTR_LEN(value, len))
 
 instead.
+
+---
+
+**mandatory**
+
+vfs_mkdir() now returns a dentry - the one returned by ->mkdir().  If
+that dentry is different from the dentry passed in, including if it is
+an IS_ERR() dentry pointer, the original dentry is dput().
+
+When vfs_mkdir() returns an error, and so both dputs() the original
+dentry and doesn't provide a replacement, it also unlocks the parent.
+Consequently the return value from vfs_mkdir() can be passed to
+end_creating() and the parent will be unlocked precisely when necessary.
+
+---
+
+**mandatory**
+
+kill_litter_super() is gone; convert to DCACHE_PERSISTENT use (as all
+in-tree filesystems have done).
+
+---
+
+**mandatory**
+
+The ->setlease() file_operation must now be explicitly set in order to provide
+support for leases. When set to NULL, the kernel will now return -EINVAL to
+attempts to set a lease. Filesystems that wish to use the kernel-internal lease
+implementation should set it to generic_setlease().
+
+---
+
+**mandatory**
+
+fs/namei.c primitives that consume filesystem references (do_renameat2(),
+do_linkat(), do_symlinkat(), do_mkdirat(), do_mknodat(), do_unlinkat()
+and do_rmdir()) are gone; they are replaced with non-consuming analogues
+(filename_renameat2(), etc.)
+Callers are adjusted - responsibility for dropping the filenames belongs
+to them now.
+
+---
+
+**mandatory**
+
+readlink_copy() now requires link length as the 4th argument. Said length needs
+to match what strlen() would return if it was ran on the string.
+
+However, if the string is freely accessible for the duration of inode's
+lifetime, consider using inode_set_cached_link() instead.
+
+---
+
+**mandatory**
+
+lookup_one_qstr_excl() is no longer exported - use start_creating() or
+similar.
+
+---
+
+**mandatory**
+
+lock_rename(), lock_rename_child(), unlock_rename() are no
+longer available.  Use start_renaming() or similar.
+
+---
+
+**recommended**
+
+If you really need to iterate through dentries for given inode, use
+for_each_alias(dentry, inode) instead of hlist_for_each_entry; better
+yet, see if any of the exported primitives could be used instead of
+the entire loop.  You still need to hold ->i_lock of the inode over
+either form of manual loop.
+
+---
+
+**mandatory**
+
+d_alloc_parallel() no longer requires a waitqueue_head.
+
+---
+
+**mandatory**
+
+d_dispose_if_unused() is gone; use __move_to_shrink_list() if you really
+need that functionality, but watch out for memory safety issues - just
+as with d_dispose_if_unused() these are not trivial; with this variant
+of API it's more explicit, since grabbing ->d_lock is caller-side, but
+d_dispose_if_unused() had all the same issues.  It's a low-level primitive;
+use only if you have no alternative.
+
+---
+
+**mandatory**
+
+The .create inode_operation no longer receives the 'excl' arg.  It must
+always assume the file does not already exist.  If the filesystem needs
+to be involved in non-exclusive create, it should provide atomic_open.
+
+---
+
+**mandatory**
+
+All struct mnt_idmap pointers handed to filesystems are const now.
+->create(), ->mkdir(), ->mknod(), ->symlink(), ->rename(), ->setattr(),
+->getattr(), ->permission(), ->tmpfile(), ->get_acl(), ->set_acl() and
+->fileattr_set() as well as the xattr ->set() handler and the vfs_*()
+helpers take a ``const struct mnt_idmap *``. mnt_idmap() and file_mnt_idmap()
+return one. The idmapping is immutable so nothing should have modified it
+anyway. References are taken and dropped via mnt_idmap_get() and
+mnt_idmap_put() as before, both accept a const pointer.
+
+---
+
+**mandatory**
+
+->mkdir() must return with the dentry positive, i.e. instantiate the
+dentry it was given or return the dentry it instantiated instead.
+open(O_CREAT|O_DIRECTORY|O_EXCL) opens whatever ->mkdir() produced; a
+negative dentry there is a bug and fails the open with -EIO after the
+directory has been created.  Filesystems that cannot do this, those
+that implement ->atomic_open() and those whose ->mkdir() drops the
+parent's i_rwsem, must set SB_I_NO_ATOMIC_MKDIR in sb->s_iflags, which
+makes that flag combination fail with -EOPNOTSUPP before any lookup.
+
+---
+
+**mandatory**
+
+d_real_inode() is gone. d_real() can fail for D_REAL_DATA now and returns an
+ERR_PTR() then, e.g., when overlayfs can't look up the data of a metacopy file
+in a data-only layer. Use d_real_data_inode(), which returns the inode hosting
+the data or an ERR_PTR(), and handle the error. Use d_real_metadata_inode() for
+the inode hosting the metadata and handle its errors as well.
+
+---
+
+**mandatory**
+
+A dentry no longer holds a reference on its parent. Instead a parent holds
+one reference for as long as ->d_children isn't empty. So d_count() of a
+directory no longer grows with the number of its children. Anything that
+compares d_count() of a directory with the number of children it expects
+needs to be adjusted. autofs was the only in-tree user that did.
+
+---
+
+**mandatory**
+
+A DCACHE_DENTRY_CURSOR dentry may show up in ->d_children of any directory
+now and not just in directories of filesystems that use dcache_dir_open().
+d_for_each_positive_child() places one when it drops ->d_lock of the parent
+to reschedule. Cursors are negative and unhashed. Anyone iterating through
+the list of children must skip them and must not grab a reference to them.
+Use d_for_each_positive_child() if you can.
+
+---
+
+**mandatory**
+
+procfs wraps the vm_operations of a mapping made by ->proc_mmap() so
+that ->open(), ->fault(), ->page_mkwrite() and ->access() run with the
+entry pinned, like for a kernfs file. Nothing else of them is called, a
+mapping with a ->close() is refused, and every mapping of an entry has
+to use the same vm_operations. Removing the entry unmaps the mappings
+in its own address space and a fault into one of them is SIGBUS from
+then on.
+
+---
+
+**mandatory**
+
+->proc_write() is gone. Implement ->proc_write_buf() instead. procfs
+copies what is written into a NUL-terminated kernel buffer of at most
+->proc_write_size bytes, PAGE_SIZE - 1 if that's 0, before it pins the
+entry and calls the method with it, so the method never touches
+userspace. Larger writes fail with -EINVAL unless the entry asks for
+PROC_ENTRY_SHORT_WRITES. The position is NULL for a stream.
+
+---
+
+**mandatory**
+
+->proc_ioctl() and ->proc_compat_ioctl() are gone. Implement
+->proc_ioctl_buf() and list the commands in ->proc_ioctl_args with how
+many bytes each copies in and out, PROC_IOCTL_IOC() fills that in for a
+command that encodes its argument. procfs copies the argument in before
+it pins the entry, calls the method with the kernel copy and copies it
+back out after unpinning the entry if the ioctl succeeded. A command
+that isn't in the table fails with -ENOTTY, 32-bit tasks go through the
+same table.
+
+---
+
+**mandatory**
+
+->proc_read() and ->proc_read_iter() are gone. Implement
+->proc_read_buf() instead. It fills a kernel buffer of at most
+->proc_read_size bytes, PAGE_SIZE if that's 0, which procfs copies to
+userspace after it unpinned the entry, so the method never touches
+userspace. Larger reads come up short unless the entry asks for
+PROC_ENTRY_FULL_READS. seq_file entries are read by procfs itself, see
+proc_create_seq() and friends. An initializer that still names
+->proc_read fails to build, seq_read() included.
+
+---
+
+**mandatory**
+
+->proc_poll() takes the file only. procfs owns a wait queue for the
+entry and does the poll_wait() on it before it calls the method, which
+only reports the mask. Wake the pollers with proc_poll_notify(). A poll
+on a removed entry reports EPOLLERR | EPOLLPRI.
+
+---
+
+**mandatory**
+
+pde_make_permanent() and proc_make_permanent() are gone. An entry that is
+never removed is created with the flag already set, PROC_ENTRY_PERMANENT
+in ->proc_flags for a proc_ops entry, proc_create_seq_permanent() or
+proc_create_single_permanent() for a seq_file one, so that nothing can
+pin it before it is permanent.
+
+---
+
+**recommended**
+
+Filesystems that set SB_RDONLY on the superblock after an error
+(errors=remount-ro) must not do that anymore. SB_RDONLY only changes under
+sb->s_umount through reconfigure_super() and freeze_super() and thaw_super()
+rely on that. Call sb_set_emergency_ro() instead. The VFS then refuses
+modifications with EROFS, refuses a remount to read-write and a new freeze,
+doesn't sync the superblock anymore and shows it as read-only. The
+filesystem still has to refuse what reaches it without passing through the
+VFS: its own allocation and journal paths and the deletion of unlinked
+inodes in ->evict_inode(). Test sb_emergency_ro() for that, or
+sb_rdonly_any() which is also true for a read-only mount. Writeback isn't
+stopped. The flusher keeps calling ->writepages() and ->write_inode() and
+the block device is still flushed, so the filesystem decides what its
+writeback still writes. Without a journal refusing only the inodes while
+the data and the bitmaps go out loses data. A remount to read-only must not
+mark the filesystem clean in that state.

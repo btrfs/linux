@@ -103,7 +103,7 @@ required:
   - arm,vexpress,config-bridge
 
 patternProperties:
-  'clk[0-9]*$':
+  '^clock-controller.*$':
     type: object
     description:
       clocks
@@ -137,8 +137,12 @@ patternProperties:
       - arm,vexpress-sysreg,func
       - "#clock-cells"
 
-  "^volt-.+$":
+  "^regulator-.+$":
     $ref: /schemas/regulator/regulator.yaml#
+    description:
+      If regulator-min-microvolt and regulator-max-microvolt do not both
+      define a range, the supply is treated as fixed and only its voltage
+      can be read.
     properties:
       compatible:
         const: arm,vexpress-volt
@@ -150,8 +154,7 @@ patternProperties:
           - const: 2
           - description: device number
 
-      label:
-        maxItems: 1
+      label: true
 
     unevaluatedProperties: false
     required:
@@ -171,8 +174,7 @@ patternProperties:
           - const: 3
           - description: device number
 
-      label:
-        maxItems: 1
+      label: true
 
     additionalProperties: false
     required:
@@ -192,8 +194,7 @@ patternProperties:
           - const: 4
           - description: device number
 
-      label:
-        maxItems: 1
+      label: true
 
     additionalProperties: false
     required:
@@ -231,8 +232,7 @@ patternProperties:
           - const: 12
           - description: device number
 
-      label:
-        maxItems: 1
+      label: true
 
     additionalProperties: false
     required:
@@ -258,8 +258,7 @@ patternProperties:
               - const: 13
               - description: second device number
 
-      label:
-        maxItems: 1
+      label: true
 
     additionalProperties: false
     required:
@@ -272,7 +271,7 @@ examples:
         compatible = "arm,vexpress,config-bus";
         arm,vexpress,config-bridge = <&v2m_sysreg>;
 
-        clk0 {
+        clock-controller {
             compatible = "arm,vexpress-osc";
             arm,vexpress-sysreg,func = <1 0>;
             #clock-cells = <0>;

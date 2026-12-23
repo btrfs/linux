@@ -205,9 +205,8 @@ static void fim_acquire_first_ts(struct imx_media_fim *fim)
 	if (!fim->enabled || fim->num_skip > 0)
 		return;
 
-	ret = wait_for_completion_timeout(
-		&fim->icap_first_event,
-		msecs_to_jiffies(IMX_MEDIA_EOF_TIMEOUT));
+	ret = wait_for_completion_timeout(&fim->icap_first_event,
+					  msecs_to_jiffies(IMX_MEDIA_EOF_TIMEOUT));
 	if (ret == 0)
 		v4l2_warn(fim->sd, "wait first icap event timeout\n");
 }
@@ -410,7 +409,7 @@ struct imx_media_fim *imx_media_fim_init(struct v4l2_subdev *sd)
 	struct imx_media_fim *fim;
 	int ret;
 
-	fim = devm_kzalloc(sd->dev, sizeof(*fim), GFP_KERNEL);
+	fim = devm_kzalloc_obj(sd->dev, *fim);
 	if (!fim)
 		return ERR_PTR(-ENOMEM);
 

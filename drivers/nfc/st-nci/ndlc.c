@@ -39,7 +39,7 @@
 #define NDLC_DUMP_SKB(info, skb)                                 \
 do {                                                             \
 	pr_debug("%s:\n", info);                                 \
-	print_hex_dump(KERN_DEBUG, "ndlc: ", DUMP_PREFIX_OFFSET, \
+	print_hex_dump_debug("ndlc: ", DUMP_PREFIX_OFFSET,       \
 			16, 1, skb->data, skb->len, 0);          \
 } while (0)
 
@@ -255,7 +255,7 @@ int ndlc_probe(void *phy_id, const struct nfc_phy_ops *phy_ops,
 {
 	struct llt_ndlc *ndlc;
 
-	ndlc = devm_kzalloc(dev, sizeof(struct llt_ndlc), GFP_KERNEL);
+	ndlc = devm_kzalloc_obj(dev, struct llt_ndlc);
 	if (!ndlc)
 		return -ENOMEM;
 

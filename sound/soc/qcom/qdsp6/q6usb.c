@@ -82,6 +82,7 @@ static int q6usb_hw_params(struct snd_pcm_substream *substream,
 	/* Notify audio DSP about the devices being offloaded */
 	ret = afe_port_send_usb_dev_param(q6usb_afe, sdev->card_idx,
 					  sdev->ppcm_idx[sdev->num_playback - 1]);
+	q6afe_port_put(q6usb_afe);
 
 out:
 	mutex_unlock(&data->mutex);
@@ -138,10 +139,11 @@ static int q6usb_audio_ports_of_xlate_dai_name(struct snd_soc_component *compone
 
 static int q6usb_get_pcm_id_from_widget(struct snd_soc_dapm_widget *w)
 {
+	struct snd_soc_card *card = snd_soc_dapm_to_card(w->dapm);
 	struct snd_soc_pcm_runtime *rtd;
 	struct snd_soc_dai *dai;
 
-	for_each_card_rtds(w->dapm->card, rtd) {
+	for_each_card_rtds(card, rtd) {
 		dai = snd_soc_rtd_to_cpu(rtd, 0);
 		/*
 		 * Only look for playback widget. RTD number carries the assigned
@@ -321,22 +323,26 @@ static int q6usb_component_probe(struct snd_soc_component *component)
 	struct snd_soc_usb *usb;
 	int ret;
 
-	/* Add the QC USB SND aux device */
-	ret = q6usb_dai_add_aux_device(data, &data->uauxdev);
-	if (ret < 0)
-		return ret;
-
 	usb = snd_soc_usb_allocate_port(component, &data->priv);
 	if (IS_ERR(usb))
-		return -ENOMEM;
+		return PTR_ERR(usb);
 
 	usb->connection_status_cb = q6usb_alsa_connection_cb;
 	usb->update_offload_route_info = q6usb_update_offload_route;
+
+	/* Add the QC USB SND aux device */
+	ret = q6usb_dai_add_aux_device(data, &data->uauxdev);
+	if (ret < 0)
+		goto free_usb_port;
 
 	snd_soc_usb_add_port(usb);
 	data->usb = usb;
 
 	return 0;
+
+free_usb_port:
+	snd_soc_usb_free_port(usb);
+	return ret;
 }
 
 static void q6usb_component_remove(struct snd_soc_component *component)
@@ -369,7 +375,7 @@ static int q6usb_dai_dev_probe(struct platform_device *pdev)
 	struct of_phandle_args args;
 	int ret;
 
-	data = devm_kzalloc(dev, sizeof(*data), GFP_KERNEL);
+	data = devm_kzalloc_obj(dev, *data);
 	if (!data)
 		return -ENOMEM;
 
@@ -381,8 +387,10 @@ static int q6usb_dai_dev_probe(struct platform_device *pdev)
 	}
 
 	ret = of_parse_phandle_with_fixed_args(node, "iommus", 1, 0, &args);
-	if (!ret)
+	if (!ret) {
 		data->priv.sid = args.args[0] & Q6_USB_SID_MASK;
+		of_node_put(args.np);
+	}
 
 	ret = devm_mutex_init(dev, &data->mutex);
 	if (ret < 0)

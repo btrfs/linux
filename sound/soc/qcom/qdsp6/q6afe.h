@@ -2,8 +2,9 @@
 
 #ifndef __Q6AFE_H__
 #define __Q6AFE_H__
+#include "../common.h"
 
-#define AFE_PORT_MAX		137
+#define AFE_PORT_MAX		(LPASS_MAX_PORT)
 
 #define MSM_AFE_PORT_TYPE_RX 0
 #define MSM_AFE_PORT_TYPE_TX 1
@@ -196,7 +197,7 @@ struct q6afe_tdm_cfg {
 };
 
 struct q6afe_cdc_dma_cfg {
-	u16	sample_rate;
+	u32	sample_rate;
 	u16	bit_width;
 	u16	data_format;
 	u16	num_channels;

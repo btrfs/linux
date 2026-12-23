@@ -88,7 +88,7 @@ static int gpu_i2c_check_status(struct gpu_i2c_dev *i2cd)
 				 500, 1000 * USEC_PER_MSEC);
 
 	if (ret) {
-		dev_err(i2cd->dev, "i2c timeout error %x\n", val);
+		dev_dbg(i2cd->dev, "i2c timeout, status %#x\n", val);
 		return -ETIMEDOUT;
 	}
 
@@ -275,7 +275,7 @@ static int gpu_i2c_probe(struct pci_dev *pdev, const struct pci_device_id *id)
 	struct gpu_i2c_dev *i2cd;
 	int status;
 
-	i2cd = devm_kzalloc(dev, sizeof(*i2cd), GFP_KERNEL);
+	i2cd = devm_kzalloc_obj(dev, *i2cd);
 	if (!i2cd)
 		return -ENOMEM;
 

@@ -64,6 +64,7 @@ int mmc_handle_undervoltage(struct mmc_host *host);
 void mmc_regulator_register_undervoltage_notifier(struct mmc_host *host);
 void mmc_regulator_unregister_undervoltage_notifier(struct mmc_host *host);
 void mmc_undervoltage_workfn(struct work_struct *work);
+int mmc_set_host_pm_flags(struct mmc_host *host, mmc_pm_flag_t flags);
 
 static inline void mmc_delay(unsigned int ms)
 {
@@ -71,6 +72,14 @@ static inline void mmc_delay(unsigned int ms)
 		usleep_range(ms * 1000, ms * 1250);
 	else
 		msleep(ms);
+}
+
+static inline void mmc_delay_us(unsigned int us)
+{
+	if (us == 0)
+		return;
+
+	fsleep(us);
 }
 
 void mmc_rescan(struct work_struct *work);
@@ -162,7 +171,7 @@ int mmc_cqe_recovery(struct mmc_host *host);
  *	@host: MMC host to prepare command
  *	@mrq: MMC request to prepare for
  *
- *	mmc_pre_req() is called in prior to mmc_start_req() to let
+ *	mmc_pre_req() is called in prior to mmc_start_request() to let
  *	host prepare for the new request. Preparation of a request may be
  *	performed while another request is running on the host.
  */

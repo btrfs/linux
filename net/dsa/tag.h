@@ -241,6 +241,31 @@ static inline void dsa_default_offload_fwd_mark(struct sk_buff *skb)
 	skb->offload_fwd_mark = !!(dp->bridge);
 }
 
+/* All link-local groups, 01:80:C2:00:00:00 to :0F */
+#define DSA_LINK_LOCAL_ALL	GENMASK(15, 0)
+
+/**
+ * dsa_link_local_offload_fwd_mark - mark a frame unless the switch trapped it
+ * @skb: received frame
+ * @trapped: link-local groups that the switch traps to the CPU, bit N for
+ *	     01:80:C2:00:00:0N
+ *
+ * Like dsa_default_offload_fwd_mark(), but leave frames to the groups in
+ * @trapped unmarked. The switch did not forward them, so the bridge decides.
+ */
+static inline void dsa_link_local_offload_fwd_mark(struct sk_buff *skb,
+						   u16 trapped)
+{
+	const u8 *addr = eth_hdr(skb)->h_dest;
+
+	/* is_link_local_ether_addr() limits addr[5] to 0x00..0x0f */
+	if (unlikely(is_link_local_ether_addr(addr)) &&
+	    (trapped & BIT(addr[5])))
+		return;
+
+	dsa_default_offload_fwd_mark(skb);
+}
+
 /* Helper for removing DSA header tags from packets in the RX path.
  * Must not be called before skb_pull(len).
  *                                                                 skb->data
@@ -317,6 +342,24 @@ static inline void *dsa_etype_header_pos_rx(struct sk_buff *skb)
 static inline void *dsa_etype_header_pos_tx(struct sk_buff *skb)
 {
 	return skb->data + 2 * ETH_ALEN;
+}
+
+static inline unsigned long dsa_xmit_port_mask(const struct sk_buff *skb,
+					       const struct net_device *dev)
+{
+	struct dsa_port *dp = dsa_user_to_port(dev);
+	unsigned long mask = BIT(dp->index);
+
+	if (IS_ENABLED(CONFIG_HSR) &&
+	    unlikely(dev->features & NETIF_F_HW_HSR_DUP)) {
+		struct net_device *hsr_dev = dp->hsr_dev;
+		struct dsa_port *other_dp;
+
+		dsa_hsr_foreach_port(other_dp, dp->ds, hsr_dev)
+			mask |= BIT(other_dp->index);
+	}
+
+	return mask;
 }
 
 /* Create 2 modaliases per tagging protocol, one to auto-load the module

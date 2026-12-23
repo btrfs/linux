@@ -1285,7 +1285,7 @@ static int sahara_probe(struct platform_device *pdev)
 	int err;
 	int i;
 
-	dev = devm_kzalloc(&pdev->dev, sizeof(*dev), GFP_KERNEL);
+	dev = devm_kzalloc_obj(&pdev->dev, *dev);
 	if (!dev)
 		return -ENOMEM;
 
@@ -1297,6 +1297,8 @@ static int sahara_probe(struct platform_device *pdev)
 	if (IS_ERR(dev->regs_base))
 		return PTR_ERR(dev->regs_base);
 
+	init_completion(&dev->dma_completion);
+
 	/* Get the IRQ */
 	irq = platform_get_irq(pdev,  0);
 	if (irq < 0)
@@ -1305,8 +1307,7 @@ static int sahara_probe(struct platform_device *pdev)
 	err = devm_request_irq(&pdev->dev, irq, sahara_irq_handler,
 			       0, dev_name(&pdev->dev), dev);
 	if (err)
-		return dev_err_probe(&pdev->dev, err,
-				     "failed to request irq\n");
+		return err;
 
 	/* clocks */
 	dev->clk_ipg = devm_clk_get_enabled(&pdev->dev, "ipg");
@@ -1368,8 +1369,6 @@ static int sahara_probe(struct platform_device *pdev)
 		return dev_err_probe(&pdev->dev, err,
 				     "Could not start crypto engine\n");
 	}
-
-	init_completion(&dev->dma_completion);
 
 	version = sahara_read(dev, SAHARA_REG_VERSION);
 	if (of_device_is_compatible(pdev->dev.of_node, "fsl,imx27-sahara")) {

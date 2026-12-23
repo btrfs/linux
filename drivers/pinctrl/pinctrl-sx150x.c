@@ -38,6 +38,8 @@ enum {
 enum {
 	SX150X_789_REG_MISC_AUTOCLEAR_OFF = 1 << 0,
 	SX150X_MAX_REGISTER = 0xad,
+	/* Widest logical register is the 32-bit RegSense quartet. */
+	SX150X_MAX_REG_BYTES = 4,
 	SX150X_IRQ_TYPE_EDGE_RISING = 0x1,
 	SX150X_IRQ_TYPE_EDGE_FALLING = 0x2,
 	SX150X_789_RESET_KEY1 = 0x12,
@@ -105,6 +107,8 @@ struct sx150x_pinctrl {
 	} irq;
 	struct mutex lock;
 	const struct sx150x_device_data *data;
+	/* Wide registers can be moved in one i2c block transfer */
+	bool block_xfer;
 };
 
 static const struct pinctrl_pin_desc sx150x_4_pins[] = {
@@ -427,9 +431,14 @@ static int __sx150x_gpio_set(struct sx150x_pinctrl *pctl, unsigned int offset,
 static int sx150x_gpio_oscio_set(struct sx150x_pinctrl *pctl,
 				 int value)
 {
-	return regmap_write(pctl->regmap,
-			    pctl->data->pri.x789.reg_clock,
-			    (value ? 0x1f : 0x10));
+	/*
+	 * RegClock[4] makes OSCIO an output and [3:0] set OSCOUT, where
+	 * 0xf is a static high and 0x0 a static low. Leave the oscillator
+	 * source in [6:5] alone.
+	 */
+	return regmap_write_bits(pctl->regmap,
+				 pctl->data->pri.x789.reg_clock, 0x1f,
+				 value ? 0x1f : 0x10);
 }
 
 static int sx150x_gpio_set(struct gpio_chip *chip, unsigned int offset,
@@ -525,7 +534,7 @@ static int sx150x_irq_set_type(struct irq_data *d, unsigned int flow_type)
 	struct sx150x_pinctrl *pctl = gpiochip_get_data(gc);
 	unsigned int n, val = 0;
 
-	if (flow_type & (IRQ_TYPE_LEVEL_HIGH | IRQ_TYPE_LEVEL_LOW))
+	if (flow_type & IRQ_TYPE_LEVEL_MASK)
 		return -EINVAL;
 
 	n = irqd_to_hwirq(d);
@@ -548,6 +557,9 @@ static irqreturn_t sx150x_irq_thread_fn(int irq, void *dev_id)
 
 	err = regmap_read(pctl->regmap, pctl->data->reg_irq_src, &val);
 	if (err < 0)
+		return IRQ_NONE;
+
+	if (!val)
 		return IRQ_NONE;
 
 	err = regmap_write(pctl->regmap, pctl->data->reg_irq_src, val);
@@ -839,17 +851,18 @@ static const struct pinconf_ops sx150x_pinconf_ops = {
 };
 
 static const struct i2c_device_id sx150x_id[] = {
-	{"sx1501q", (kernel_ulong_t) &sx1501q_device_data },
-	{"sx1502q", (kernel_ulong_t) &sx1502q_device_data },
-	{"sx1503q", (kernel_ulong_t) &sx1503q_device_data },
-	{"sx1504q", (kernel_ulong_t) &sx1504q_device_data },
-	{"sx1505q", (kernel_ulong_t) &sx1505q_device_data },
-	{"sx1506q", (kernel_ulong_t) &sx1506q_device_data },
-	{"sx1507q", (kernel_ulong_t) &sx1507q_device_data },
-	{"sx1508q", (kernel_ulong_t) &sx1508q_device_data },
-	{"sx1509q", (kernel_ulong_t) &sx1509q_device_data },
-	{}
+	{ .name = "sx1501q", .driver_data = (kernel_ulong_t)&sx1501q_device_data },
+	{ .name = "sx1502q", .driver_data = (kernel_ulong_t)&sx1502q_device_data },
+	{ .name = "sx1503q", .driver_data = (kernel_ulong_t)&sx1503q_device_data },
+	{ .name = "sx1504q", .driver_data = (kernel_ulong_t)&sx1504q_device_data },
+	{ .name = "sx1505q", .driver_data = (kernel_ulong_t)&sx1505q_device_data },
+	{ .name = "sx1506q", .driver_data = (kernel_ulong_t)&sx1506q_device_data },
+	{ .name = "sx1507q", .driver_data = (kernel_ulong_t)&sx1507q_device_data },
+	{ .name = "sx1508q", .driver_data = (kernel_ulong_t)&sx1508q_device_data },
+	{ .name = "sx1509q", .driver_data = (kernel_ulong_t)&sx1509q_device_data },
+	{ }
 };
+MODULE_DEVICE_TABLE(i2c, sx150x_id);
 
 static const struct of_device_id sx150x_of_match[] = {
 	{ .compatible = "semtech,sx1501q", .data = &sx1501q_device_data },
@@ -1056,6 +1069,24 @@ static int sx150x_regmap_reg_read(void *context, unsigned int reg,
 	 *		reg + 3 [ 3 3 2 2 1 1 0 0 ]
 	 */
 
+	if (pctl->block_xfer && width > 8) {
+		const int count = width / 8;
+		u8 buf[SX150X_MAX_REG_BYTES];
+
+		ret = i2c_smbus_read_i2c_block_data(i2c, reg, count, buf);
+		if (ret < 0)
+			return ret;
+		if (ret != count)
+			return -EIO;
+
+		for (n = 0, val = 0; n < count; n++)
+			val = (val << 8) | buf[n];
+
+		*result = sx150x_maybe_swizzle(pctl, reg, val);
+
+		return 0;
+	}
+
 	for (n = width, val = 0, idx = reg; n > 0; n -= 8, idx++) {
 		val <<= 8;
 
@@ -1080,6 +1111,17 @@ static int sx150x_regmap_reg_write(void *context, unsigned int reg,
 	const int width = sx150x_regmap_reg_width(pctl, reg);
 
 	val = sx150x_maybe_swizzle(pctl, reg, val);
+
+	if (pctl->block_xfer && width > 8) {
+		const int count = width / 8;
+		u8 buf[SX150X_MAX_REG_BYTES];
+		int i;
+
+		for (i = 0, n = (width - 1) & ~7; i < count; i++, n -= 8)
+			buf[i] = (val >> n) & 0xff;
+
+		return i2c_smbus_write_i2c_block_data(i2c, reg, count, buf);
+	}
 
 	n = (width - 1) & ~7;
 	do {
@@ -1122,12 +1164,13 @@ static int sx150x_probe(struct i2c_client *client)
 				     I2C_FUNC_SMBUS_WRITE_WORD_DATA;
 	struct device *dev = &client->dev;
 	struct sx150x_pinctrl *pctl;
+	u32 irq_type = 0;
 	int ret;
 
 	if (!i2c_check_functionality(client->adapter, i2c_funcs))
 		return -ENOSYS;
 
-	pctl = devm_kzalloc(dev, sizeof(*pctl), GFP_KERNEL);
+	pctl = devm_kzalloc_obj(dev, *pctl);
 	if (!pctl)
 		return -ENOMEM;
 
@@ -1139,6 +1182,17 @@ static int sx150x_probe(struct i2c_client *client)
 	pctl->data = i2c_get_match_data(client);
 	if (!pctl->data)
 		return -EINVAL;
+
+	/*
+	 * The 789 parts auto-increment the register address across a
+	 * multi-byte access unless that is disabled in RegMisc, which
+	 * sx150x_init_misc() leaves enabled, so a wide register can be moved
+	 * in one transfer. The 123 and 456 datasheets do not document the
+	 * same behaviour, so those parts stay on byte-at-a-time access.
+	 */
+	pctl->block_xfer = pctl->data->model == SX150X_789 &&
+			   i2c_check_functionality(client->adapter,
+						   I2C_FUNC_SMBUS_I2C_BLOCK);
 
 	pctl->regmap = devm_regmap_init(dev, NULL, pctl,
 					&sx150x_regmap_config);
@@ -1221,18 +1275,34 @@ static int sx150x_probe(struct i2c_client *client)
 		girq->handler = handle_bad_irq;
 		girq->threaded = true;
 
-		ret = devm_request_threaded_irq(dev, client->irq, NULL,
-						sx150x_irq_thread_fn,
-						IRQF_ONESHOT | IRQF_SHARED |
-						IRQF_TRIGGER_FALLING,
-						client->name, pctl);
-		if (ret < 0)
-			return ret;
+		irq_type = irq_get_trigger_type(client->irq);
+		switch (irq_type) {
+		case IRQF_TRIGGER_FALLING:
+		case IRQF_TRIGGER_LOW:
+			break;
+		case IRQF_TRIGGER_NONE:
+			irq_type = IRQF_TRIGGER_FALLING;
+			break;
+		default:
+			return dev_err_probe(dev, -EINVAL,
+					"unsupported irq trigger type %x\n",
+					irq_type);
+		}
 	}
 
 	ret = devm_gpiochip_add_data(dev, &pctl->gpio, pctl);
 	if (ret)
 		return ret;
+
+	if (client->irq > 0) {
+		ret = devm_request_threaded_irq(dev, client->irq, NULL,
+						sx150x_irq_thread_fn,
+						IRQF_ONESHOT | IRQF_SHARED |
+						irq_type,
+						client->name, pctl);
+		if (ret < 0)
+			return ret;
+	}
 
 	/*
 	 * Pin control functions need to be enabled AFTER registering the

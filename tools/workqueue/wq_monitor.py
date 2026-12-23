@@ -37,9 +37,6 @@ import re
 import time
 import json
 
-import drgn
-from drgn.helpers.linux.list import list_for_each_entry
-
 import argparse
 parser = argparse.ArgumentParser(description=desc,
                                  formatter_class=argparse.RawTextHelpFormatter)
@@ -50,6 +47,9 @@ parser.add_argument('-i', '--interval', metavar='SECS', type=float, default=1,
 parser.add_argument('-j', '--json', action='store_true',
                     help='Output in json')
 args = parser.parse_args()
+
+import drgn
+from drgn.helpers.linux.list import list_for_each_entry
 
 workqueues              = prog['workqueues']
 
@@ -67,8 +67,8 @@ PWQ_STAT_RESCUED        = prog['PWQ_STAT_RESCUED']	# linked work items executed 
 PWQ_NR_STATS            = prog['PWQ_NR_STATS']
 
 class WqStats:
-    def __init__(self, wq):
-        self.name = wq.name.string_().decode()
+    def __init__(self, wq, name):
+        self.name = name
         self.unbound = wq.flags & WQ_UNBOUND != 0
         self.mem_reclaim = wq.flags & WQ_MEM_RECLAIM != 0
         self.stats = [0] * PWQ_NR_STATS
@@ -152,13 +152,14 @@ def main():
             print(WqStats.table_header_str())
 
         for wq in list_for_each_entry('struct workqueue_struct', workqueues.address_of_(), 'list'):
-            stats = WqStats(wq)
-            if filter_re and not filter_re.search(stats.name):
+            name = wq.name.string_().decode()
+            if filter_re and not filter_re.search(name):
                 continue
+            stats = WqStats(wq, name)
             if table_fmt:
                 print(stats.table_row_str())
             else:
-                print(stats.dict(now))
+                print(json.dumps(stats.dict(now)))
 
         if interval == 0:
             break

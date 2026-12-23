@@ -13,6 +13,8 @@
 #include <linux/types.h>
 #include <linux/spinlock.h>
 
+#include <sound/dmaengine_pcm.h>
+
 #include "ux500_msp_i2s.h"
 
 #define UX500_NBR_OF_DAI	4
@@ -21,17 +23,6 @@
 			SNDRV_PCM_RATE_44100 | SNDRV_PCM_RATE_48000)
 
 #define UX500_I2S_FORMATS (SNDRV_PCM_FMTBIT_S16_LE)
-
-#define FRAME_PER_SINGLE_SLOT_8_KHZ		31
-#define FRAME_PER_SINGLE_SLOT_16_KHZ	124
-#define FRAME_PER_SINGLE_SLOT_44_1_KHZ	63
-#define FRAME_PER_SINGLE_SLOT_48_KHZ	49
-#define FRAME_PER_2_SLOTS				31
-#define FRAME_PER_8_SLOTS				138
-#define FRAME_PER_16_SLOTS				277
-
-#define UX500_MSP_INTERNAL_CLOCK_FREQ  40000000
-#define UX500_MSP1_INTERNAL_CLOCK_FREQ UX500_MSP_INTERNAL_CLOCK_FREQ
 
 #define UX500_MSP_MIN_CHANNELS		1
 #define UX500_MSP_MAX_CHANNELS		8
@@ -45,22 +36,20 @@ enum ux500_msp_clock_id {
 
 struct ux500_msp_i2s_drvdata {
 	struct ux500_msp *msp;
-	struct regulator *reg_vape;
 	unsigned int fmt;
+	unsigned int configured;
 	unsigned int tx_mask;
 	unsigned int rx_mask;
 	int slots;
 	int slot_width;
+	struct snd_dmaengine_dai_dma_data playback_dma_data;
+	struct snd_dmaengine_dai_dma_data capture_dma_data;
 
 	/* Clocks */
 	unsigned int master_clk;
 	struct clk *clk;
 	struct clk *pclk;
 
-	/* Regulators */
-	int vape_opp_constraint;
 };
-
-int ux500_msp_dai_set_data_delay(struct snd_soc_dai *dai, int delay);
 
 #endif

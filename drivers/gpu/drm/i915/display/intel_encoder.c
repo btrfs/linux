@@ -108,12 +108,12 @@ struct intel_digital_port *intel_dig_port_alloc(void)
 {
 	struct intel_digital_port *dig_port;
 
-	dig_port = kzalloc(sizeof(*dig_port), GFP_KERNEL);
+	dig_port = kzalloc_obj(*dig_port);
 	if (!dig_port)
 		return NULL;
 
-	dig_port->hdmi.hdmi_reg = INVALID_MMIO_REG;
-	dig_port->dp.output_reg = INVALID_MMIO_REG;
+	dig_port->hdmi.hdmi_reg = INTEL_REG_INVALID;
+	dig_port->dp.output_reg = INTEL_REG_INVALID;
 	dig_port->aux_ch = AUX_CH_NONE;
 	dig_port->max_lanes = 4;
 

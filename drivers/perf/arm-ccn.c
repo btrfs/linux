@@ -10,7 +10,6 @@
 #include <linux/interrupt.h>
 #include <linux/io.h>
 #include <linux/module.h>
-#include <linux/mod_devicetable.h>
 #include <linux/perf_event.h>
 #include <linux/platform_device.h>
 #include <linux/slab.h>
@@ -217,7 +216,7 @@ static void arm_ccn_pmu_config_set(u64 *config, u32 node_xp, u32 type, u32 port)
 
 #define CCN_FORMAT_ATTR(_name, _config) \
 	struct dev_ext_attribute arm_ccn_pmu_format_attr_##_name = \
-			{ __ATTR(_name, S_IRUGO, device_show_string, \
+			{ __DEVICE_ATTR(_name, S_IRUGO, device_show_string, \
 			NULL), _config }
 
 static CCN_FORMAT_ATTR(node, "config:0-7");
@@ -538,7 +537,7 @@ static ssize_t arm_ccn_pmu_cpumask_show(struct device *dev,
 {
 	struct arm_ccn *ccn = pmu_to_arm_ccn(dev_get_drvdata(dev));
 
-	return cpumap_print_to_pagebuf(true, buf, cpumask_of(ccn->dt.cpu));
+	return sysfs_emit(buf, "%*pbl\n", cpumask_pr_args(cpumask_of(ccn->dt.cpu)));
 }
 
 static struct device_attribute arm_ccn_pmu_cpumask_attr =
@@ -743,6 +742,15 @@ static int arm_ccn_pmu_event_init(struct perf_event *event)
 	node_xp = CCN_CONFIG_NODE(event->attr.config);
 	type = CCN_CONFIG_TYPE(event->attr.config);
 	event_id = CCN_CONFIG_EVENT(event->attr.config);
+
+	/* Check that the watchpoint mask index is in range */
+	if (event_id == CCN_EVENT_WATCHPOINT &&
+	    CCN_CONFIG_MASK(event->attr.config) >=
+	    ARRAY_SIZE(ccn->dt.cmp_mask)) {
+		dev_dbg(ccn->dev, "Invalid cmp mask index %llu\n",
+			CCN_CONFIG_MASK(event->attr.config));
+		return -EINVAL;
+	}
 
 	/* Validate node/xp vs topology */
 	switch (type) {
@@ -1215,7 +1223,6 @@ static int arm_ccn_pmu_init(struct arm_ccn *ccn)
 	int err;
 
 	/* Initialize DT subsystem */
-	ccn->dt.base = ccn->base + CCN_REGION_SIZE;
 	spin_lock_init(&ccn->dt.config_lock);
 	writel(CCN_DT_PMOVSR_CLR__MASK, ccn->dt.base + CCN_DT_PMOVSR_CLR);
 	writel(CCN_DT_CTL__DT_EN, ccn->dt.base + CCN_DT_CTL);
@@ -1454,7 +1461,7 @@ static int arm_ccn_probe(struct platform_device *pdev)
 	int irq;
 	int err;
 
-	ccn = devm_kzalloc(&pdev->dev, sizeof(*ccn), GFP_KERNEL);
+	ccn = devm_kzalloc_obj(&pdev->dev, *ccn);
 	if (!ccn)
 		return -ENOMEM;
 	ccn->dev = &pdev->dev;
@@ -1463,6 +1470,7 @@ static int arm_ccn_probe(struct platform_device *pdev)
 	ccn->base = devm_platform_ioremap_resource(pdev, 0);
 	if (IS_ERR(ccn->base))
 		return PTR_ERR(ccn->base);
+	ccn->dt.base = ccn->base + CCN_REGION_SIZE;
 
 	irq = platform_get_irq(pdev, 0);
 	if (irq < 0)
@@ -1492,10 +1500,8 @@ static int arm_ccn_probe(struct platform_device *pdev)
 	if (err)
 		return err;
 
-	ccn->node = devm_kcalloc(ccn->dev, ccn->num_nodes, sizeof(*ccn->node),
-				 GFP_KERNEL);
-	ccn->xp = devm_kcalloc(ccn->dev, ccn->num_xps, sizeof(*ccn->node),
-			       GFP_KERNEL);
+	ccn->node = devm_kzalloc_objs(ccn->dev, *ccn->node, ccn->num_nodes);
+	ccn->xp = devm_kzalloc_objs(ccn->dev, *ccn->node, ccn->num_xps);
 	if (!ccn->node || !ccn->xp)
 		return -ENOMEM;
 

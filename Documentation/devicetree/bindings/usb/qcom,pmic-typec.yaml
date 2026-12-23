@@ -22,12 +22,12 @@ properties:
           - enum:
               - qcom,pm6150-typec
               - qcom,pm7250b-typec
+              - qcom,pm8550b-typec
           - const: qcom,pm8150b-typec
       - items:
           - enum:
               - qcom,pm4125-typec
           - const: qcom,pmi632-typec
-
 
   connector:
     type: object
@@ -80,22 +80,17 @@ properties:
       - const: fr-swap
 
   vdd-vbus-supply:
-    description: VBUS power supply.
+    deprecated: true
+    description: use connector/vbus-supply instead.
 
   vdd-pdphy-supply:
     description: VDD regulator supply to the PDPHY.
-
-  port:
-    $ref: /schemas/graph.yaml#/properties/port
-    description:
-      Contains a port which produces data-role switching messages.
 
 required:
   - compatible
   - reg
   - interrupts
   - interrupt-names
-  - vdd-vbus-supply
 
 allOf:
   - if:

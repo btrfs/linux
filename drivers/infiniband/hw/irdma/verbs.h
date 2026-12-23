@@ -65,12 +65,13 @@ struct irdma_hmc_pble {
 struct irdma_cq_mr {
 	struct irdma_hmc_pble cq_pbl;
 	dma_addr_t shadow;
-	bool split;
+	u16 cq_pages;
 };
 
 struct irdma_srq_mr {
 	struct irdma_hmc_pble srq_pbl;
 	dma_addr_t shadow;
+	u16 rq_pages;
 };
 
 struct irdma_qp_mr {
@@ -79,6 +80,8 @@ struct irdma_qp_mr {
 	dma_addr_t shadow;
 	dma_addr_t rq_pa;
 	struct page *sq_page;
+	u16 sq_pages;
+	u16 rq_pages;
 };
 
 struct irdma_cq_buf {
@@ -111,7 +114,8 @@ struct irdma_mr {
 	};
 	struct ib_umem *region;
 	int access;
-	u8 is_hwreg;
+	bool is_hwreg:1;
+	bool dma_mr:1;
 	u16 type;
 	u32 page_cnt;
 	u64 page_size;
@@ -120,6 +124,7 @@ struct irdma_mr {
 	u64 len;
 	u64 pgaddrmem[IRDMA_MAX_SAVED_PHY_PGADDR];
 	struct irdma_pbl iwpbl;
+	refcount_t user_ring_refs;
 };
 
 struct irdma_srq {
@@ -128,6 +133,7 @@ struct irdma_srq {
 	struct irdma_dma_mem kmem;
 	u64 *srq_wrid_mem;
 	refcount_t refcnt;
+	struct completion free_srq;
 	spinlock_t lock; /* for poll srq */
 	struct irdma_pbl *iwpbl;
 	struct irdma_sge *sg_list;
@@ -152,6 +158,8 @@ struct irdma_cq {
 	struct list_head resize_list;
 	struct irdma_cq_poll_info cur_cqe;
 	struct list_head cmpl_generated;
+	struct irdma_pbl *iwpbl;
+	struct irdma_pbl *iwpbl_shadow;
 };
 
 struct irdma_cmpl_gen {

@@ -43,7 +43,6 @@ int __cpu_disable(void)
 	return 0;
 }
 
-#ifdef CONFIG_HOTPLUG_CPU
 /*
  * Called on the thread which is asking for a CPU to be shutdown, if the
  * CPU reported dead to the hotplug core.
@@ -58,8 +57,8 @@ void arch_cpuhp_cleanup_dead_cpu(unsigned int cpu)
 	/* Verify from the firmware if the cpu is really stopped*/
 	if (cpu_ops->cpu_is_stopped)
 		ret = cpu_ops->cpu_is_stopped(cpu);
-	if (ret)
-		pr_warn("CPU%u may not have stopped: %d\n", cpu, ret);
+	if (!ret)
+		pr_warn("CPU%u may not have stopped\n", cpu);
 }
 
 /*
@@ -67,12 +66,9 @@ void arch_cpuhp_cleanup_dead_cpu(unsigned int cpu)
  */
 void __noreturn arch_cpu_idle_dead(void)
 {
-	idle_task_exit();
-
 	cpuhp_ap_report_dead();
 
 	cpu_ops->cpu_stop();
 	/* It should never reach here */
 	BUG();
 }
-#endif

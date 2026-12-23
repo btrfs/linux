@@ -17,6 +17,14 @@ allOf:
           contains:
             const: xlnx,versal-ospi-1.0
     then:
+      properties:
+        resets:
+          maxItems: 1
+
+        reset-names:
+          items:
+            - const: qspi
+
       required:
         - power-domains
   - if:
@@ -28,21 +36,30 @@ allOf:
       properties:
         resets:
           minItems: 2
-          maxItems: 3
 
         reset-names:
           minItems: 2
-          maxItems: 3
-          items:
-            enum: [ qspi, qspi-ocp, rstc_ref ]
-
-    else:
+  - if:
+      properties:
+        compatible:
+          contains:
+            enum:
+              - amd,pensando-elba-qspi
+              - amd,versal2-ospi
+              - intel,lgm-qspi
+              - intel,socfpga-qspi
+              - mobileye,eyeq5-ospi
+              - renesas,rzn1-qspi
+              - ti,am654-ospi
+              - ti,k2g-qspi
+    then:
       properties:
         resets:
+          minItems: 2
           maxItems: 2
 
         reset-names:
-          minItems: 1
+          minItems: 2
           maxItems: 2
           items:
             enum: [ qspi, qspi-ocp ]
@@ -61,6 +78,20 @@ allOf:
         cdns,fifo-depth:
           enum: [ 128, 256 ]
           default: 128
+  - if:
+      properties:
+        compatible:
+          contains:
+            const: renesas,rzn1-qspi
+    then:
+      properties:
+        cdns,trigger-address: false
+        cdns,fifo-depth: false
+        cdns,fifo-width: false
+    else:
+      required:
+        - cdns,trigger-address
+        - cdns,fifo-depth
 
 properties:
   compatible:
@@ -80,6 +111,9 @@ properties:
           # controllers are meant to be used with flashes of all kinds,
           # ie. also NAND flashes, not only NOR flashes.
           - const: cdns,qspi-nor
+      - items:
+          - const: renesas,r9a06g032-qspi
+          - const: renesas,rzn1-qspi
       - const: cdns,qspi-nor
         deprecated: true
 
@@ -137,11 +171,11 @@ properties:
     maxItems: 1
 
   resets:
-    minItems: 2
+    minItems: 1
     maxItems: 3
 
   reset-names:
-    minItems: 2
+    minItems: 1
     maxItems: 3
     items:
       enum: [ qspi, qspi-ocp, rstc_ref ]
@@ -163,8 +197,6 @@ required:
   - reg
   - interrupts
   - clocks
-  - cdns,fifo-width
-  - cdns,trigger-address
   - '#address-cells'
   - '#size-cells'
 
@@ -172,7 +204,7 @@ unevaluatedProperties: false
 
 examples:
   - |
-    qspi: spi@ff705000 {
+    spi@ff705000 {
         compatible = "intel,socfpga-qspi", "cdns,qspi-nor";
         #address-cells = <1>;
         #size-cells = <0>;

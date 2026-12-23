@@ -183,18 +183,23 @@
 						rpmpd_opp_ret: opp1 {
 							opp-level = <1>;
 						};
+
 						rpmpd_opp_svs_krait: opp2 {
 							opp-level = <2>;
 						};
+
 						rpmpd_opp_svs_soc: opp3 {
 							opp-level = <3>;
 						};
+
 						rpmpd_opp_nom: opp4 {
 							opp-level = <4>;
 						};
+
 						rpmpd_opp_turbo: opp5 {
 							opp-level = <5>;
 						};
+
 						rpmpd_opp_super_turbo: opp6 {
 							opp-level = <6>;
 						};
@@ -959,7 +964,7 @@
 			resets = <&gcc GCC_MSS_RESTART>;
 			reset-names = "mss_restart";
 
-			power-domains = <&rpmpd MSM8226_VDDCX>;
+			power-domains = <&rpmpd RPMPD_VDDCX>;
 			power-domain-names = "cx";
 
 			qcom,ext-bhs-reg = <&tcsr_regs_1 0x194>;
@@ -1372,7 +1377,7 @@
 					      <&adsp_smp2p_in 3 IRQ_TYPE_EDGE_RISING>;
 			interrupt-names = "wdog", "fatal", "ready", "handover", "stop-ack";
 
-			power-domains = <&rpmpd MSM8226_VDDCX>;
+			power-domains = <&rpmpd RPMPD_VDDCX>;
 			power-domain-names = "cx";
 
 			clocks = <&rpmcc RPM_SMD_XO_CLK_SRC>;

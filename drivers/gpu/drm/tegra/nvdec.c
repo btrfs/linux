@@ -434,13 +434,13 @@ static int nvdec_probe(struct platform_device *pdev)
 		return err;
 	}
 
-	nvdec = devm_kzalloc(dev, sizeof(*nvdec), GFP_KERNEL);
+	nvdec = devm_kzalloc_obj(dev, *nvdec);
 	if (!nvdec)
 		return -ENOMEM;
 
 	nvdec->config = of_device_get_match_data(dev);
 
-	syncpts = devm_kzalloc(dev, sizeof(*syncpts), GFP_KERNEL);
+	syncpts = devm_kzalloc_obj(dev, *syncpts);
 	if (!syncpts)
 		return -ENOMEM;
 
@@ -546,6 +546,7 @@ static void nvdec_remove(struct platform_device *pdev)
 {
 	struct nvdec *nvdec = platform_get_drvdata(pdev);
 
+	pm_runtime_dont_use_autosuspend(&pdev->dev);
 	pm_runtime_disable(&pdev->dev);
 	host1x_client_unregister(&nvdec->client.base);
 	falcon_exit(&nvdec->falcon);

@@ -16,6 +16,8 @@
 		mmc1 = &usdhc1; /* MMC/SD Slot */
 		/delete-property/ mmc2;
 		/delete-property/ mmc3;
+		spi0 = &ecspi4;
+		/delete-property/ spi3;
 	};
 
 	backlight: backlight {
@@ -555,11 +557,8 @@
 	/* STMPE811 touch screen controller */
 	stmpe811@41 {
 		compatible = "st,stmpe811";
-		blocks = <0x5>;
 		interrupts = <20 IRQ_TYPE_LEVEL_LOW>;
 		interrupt-parent = <&gpio6>;
-		id = <0>;
-		irq-trigger = <0x1>;
 		pinctrl-names = "default";
 		pinctrl-0 = <&pinctrl_touch_int>;
 		reg = <0x41>;
@@ -589,7 +588,7 @@
 			st,touch-det-delay = <5>;
 		};
 
-		stmpe_adc: stmpe_adc {
+		stmpe_adc: adc {
 			compatible = "st,stmpe-adc";
 			/* forbid to use ADC channels 3-0 (touch) */
 			st,norequest-mask = <0x0F>;

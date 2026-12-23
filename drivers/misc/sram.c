@@ -13,6 +13,7 @@
 #include <linux/of.h>
 #include <linux/of_address.h>
 #include <linux/platform_device.h>
+#include <linux/pm_runtime.h>
 #include <linux/regmap.h>
 #include <linux/slab.h>
 #include <linux/mfd/syscon.h>
@@ -191,7 +192,7 @@ static int sram_reserve_regions(struct sram_dev *sram, struct resource *res)
 	 * after the reserved blocks from the dt are processed.
 	 */
 	nblocks = (np) ? of_get_available_child_count(np) + 1 : 1;
-	rblocks = kcalloc(nblocks, sizeof(*rblocks), GFP_KERNEL);
+	rblocks = kzalloc_objs(*rblocks, nblocks);
 	if (!rblocks)
 		return -ENOMEM;
 
@@ -267,9 +268,8 @@ static int sram_reserve_regions(struct sram_dev *sram, struct resource *res)
 	list_sort(NULL, &reserve_list, sram_reserve_cmp);
 
 	if (exports) {
-		sram->partition = devm_kcalloc(sram->dev,
-				       exports, sizeof(*sram->partition),
-				       GFP_KERNEL);
+		sram->partition = devm_kzalloc_objs(sram->dev, *sram->partition,
+						    exports);
 		if (!sram->partition) {
 			ret = -ENOMEM;
 			goto err_chunks;
@@ -370,7 +370,7 @@ static const struct of_device_id sram_dt_ids[] = {
 	{ .compatible = "nvidia,tegra186-sysram", .data = &tegra_sysram_config },
 	{ .compatible = "nvidia,tegra194-sysram", .data = &tegra_sysram_config },
 	{ .compatible = "nvidia,tegra234-sysram", .data = &tegra_sysram_config },
-	{}
+	{ }
 };
 
 static int sram_probe(struct platform_device *pdev)
@@ -380,10 +380,12 @@ static int sram_probe(struct platform_device *pdev)
 	int ret;
 	struct resource *res;
 	struct clk *clk;
+	bool keep_active;
+	unsigned int i;
 
 	config = of_device_get_match_data(&pdev->dev);
 
-	sram = devm_kzalloc(&pdev->dev, sizeof(*sram), GFP_KERNEL);
+	sram = devm_kzalloc_obj(&pdev->dev, *sram);
 	if (!sram)
 		return -ENOMEM;
 
@@ -424,6 +426,24 @@ static int sram_probe(struct platform_device *pdev)
 		if (ret)
 			goto err_free_partitions;
 	}
+
+	/*
+	 * Sysfs users need retained contents; init-only platforms have no
+	 * runtime resume support. Keep both powered while the driver is bound.
+	 */
+	keep_active = config && config->init;
+	for (i = 0; i < sram->partitions; i++)
+		keep_active |= sram->partition[i].battr.size != 0;
+
+	if (keep_active) {
+		ret = devm_pm_runtime_get_noresume(sram->dev);
+		if (ret)
+			goto err_free_partitions;
+	}
+
+	ret = devm_pm_runtime_set_active_enabled(&pdev->dev);
+	if (ret)
+		goto err_free_partitions;
 
 	if (sram->pool)
 		dev_dbg(sram->dev, "SRAM pool: %zu KiB @ 0x%p\n",

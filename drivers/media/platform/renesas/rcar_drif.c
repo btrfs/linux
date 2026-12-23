@@ -464,7 +464,7 @@ rcar_drif_get_fbuf(struct rcar_drif_sdr *sdr)
 					rcar_drif_frame_buf, list);
 	if (!fbuf) {
 		/*
-		 * App is late in enqueing buffers. Samples lost & there will
+		 * App is late in enqueuing buffers. Samples lost & there will
 		 * be a gap in sequence number when app recovers
 		 */
 		rdrif_dbg(sdr, "\napp late: prod %u\n", sdr->produced);
@@ -610,8 +610,7 @@ static int rcar_drif_qbuf(struct rcar_drif *ch)
 	}
 
 	/* Submit descriptor */
-	rxd->callback = rcar_drif_dma_complete;
-	rxd->callback_param = ch;
+	dmaengine_desc_set_callback(rxd, rcar_drif_dma_complete, NULL, ch);
 	cookie = dmaengine_submit(rxd);
 	if (dma_submit_error(cookie)) {
 		rdrif_err(sdr, "ch%u: dma submit failed\n", ch->num);
@@ -1246,6 +1245,7 @@ static struct device_node *rcar_drif_bond_enabled(struct platform_device *p)
 	if (np && of_device_is_available(np))
 		return np;
 
+	of_node_put(np);
 	return NULL;
 }
 
@@ -1374,7 +1374,7 @@ static int rcar_drif_probe(struct platform_device *pdev)
 	int ret;
 
 	/* Reserve memory for enabled channel */
-	ch = devm_kzalloc(&pdev->dev, sizeof(*ch), GFP_KERNEL);
+	ch = devm_kzalloc_obj(&pdev->dev, *ch);
 	if (!ch)
 		return -ENOMEM;
 
@@ -1408,7 +1408,7 @@ static int rcar_drif_probe(struct platform_device *pdev)
 	}
 
 	/* Reserve memory for SDR structure */
-	sdr = devm_kzalloc(&pdev->dev, sizeof(*sdr), GFP_KERNEL);
+	sdr = devm_kzalloc_obj(&pdev->dev, *sdr);
 	if (!sdr) {
 		of_node_put(np);
 		return -ENOMEM;

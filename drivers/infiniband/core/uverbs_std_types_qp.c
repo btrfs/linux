@@ -248,8 +248,7 @@ static int UVERBS_HANDLER(UVERBS_METHOD_QP_CREATE)(
 	set_caps(&attr, &cap, true);
 	mutex_init(&obj->mcast_lock);
 
-	qp = ib_create_qp_user(device, pd, &attr, &attrs->driver_udata, obj,
-			       KBUILD_MODNAME);
+	qp = ib_create_qp_user(device, pd, &attr, attrs, obj, KBUILD_MODNAME);
 	if (IS_ERR(qp)) {
 		ret = PTR_ERR(qp);
 		goto err_put;
@@ -340,6 +339,12 @@ DECLARE_UVERBS_NAMED_METHOD(
 	UVERBS_ATTR_PTR_OUT(UVERBS_ATTR_CREATE_QP_RESP_QP_NUM,
 			   UVERBS_ATTR_TYPE(u32),
 			   UA_MANDATORY),
+	UVERBS_ATTR_UMEM(UVERBS_ATTR_CREATE_QP_BUF_UMEM,
+			 UA_OPTIONAL),
+	UVERBS_ATTR_UMEM(UVERBS_ATTR_CREATE_QP_RQ_BUF_UMEM,
+			 UA_OPTIONAL),
+	UVERBS_ATTR_UMEM(UVERBS_ATTR_CREATE_QP_SQ_BUF_UMEM,
+			 UA_OPTIONAL),
 	UVERBS_ATTR_UHW());
 
 static int UVERBS_HANDLER(UVERBS_METHOD_QP_DESTROY)(
@@ -367,11 +372,88 @@ DECLARE_UVERBS_NAMED_METHOD(
 			    UVERBS_ATTR_TYPE(struct ib_uverbs_destroy_qp_resp),
 			    UA_MANDATORY));
 
+/* Remote writes cover remote writes both without and with immediate data */
+static u32 comp_action_ops_covered(u32 op_mask)
+{
+	if (op_mask & IB_UVERBS_COMP_ACTION_OP_REMOTE_RDMA_WRITE)
+		op_mask |= IB_UVERBS_COMP_ACTION_OP_REMOTE_RDMA_WRITE_WITHOUT_IMM |
+			   IB_UVERBS_COMP_ACTION_OP_REMOTE_RDMA_WRITE_WITH_IMM;
+
+	return op_mask;
+}
+
+static int UVERBS_HANDLER(UVERBS_METHOD_QP_ATTACH_COMP_ACTION)(
+	struct uverbs_attr_bundle *attrs)
+{
+	struct ib_uobject *qp_uobj = uverbs_attr_get_uobject(
+		attrs, UVERBS_ATTR_QP_ATTACH_COMP_ACTION_HANDLE);
+	struct ib_comp_action *ca = uverbs_attr_get_obj(
+		attrs, UVERBS_ATTR_QP_ATTACH_COMP_ACTION_ACTION_HANDLE);
+	struct ib_qp_attach_comp_action_attr attr = {};
+	struct ib_qp *qp = qp_uobj->object;
+	int ret;
+
+	if (!ca->device->ops.qp_attach_comp_action)
+		return -EOPNOTSUPP;
+
+	if (qp->real_qp != qp)
+		return -EINVAL;
+
+	ret = uverbs_get_flags32(&attr.op_mask, attrs,
+				 UVERBS_ATTR_QP_ATTACH_COMP_ACTION_OP_MASK,
+				 IB_UVERBS_COMP_ACTION_OP_SEND |
+				 IB_UVERBS_COMP_ACTION_OP_RECV |
+				 IB_UVERBS_COMP_ACTION_OP_RDMA_READ |
+				 IB_UVERBS_COMP_ACTION_OP_REMOTE_RDMA_READ |
+				 IB_UVERBS_COMP_ACTION_OP_RDMA_WRITE |
+				 IB_UVERBS_COMP_ACTION_OP_REMOTE_RDMA_WRITE |
+				 IB_UVERBS_COMP_ACTION_OP_REMOTE_RDMA_WRITE_WITHOUT_IMM |
+				 IB_UVERBS_COMP_ACTION_OP_REMOTE_RDMA_WRITE_WITH_IMM);
+	if (ret)
+		return ret;
+
+	if (!attr.op_mask)
+		return -EINVAL;
+
+	if (comp_action_ops_covered(attr.op_mask) & qp->comp_action_op_mask)
+		return -EBUSY;
+
+	ret = xa_err(xa_store(&qp->comp_actions, attr.op_mask, ca, GFP_KERNEL));
+	if (ret)
+		return ret;
+
+	ret = qp->device->ops.qp_attach_comp_action(qp, ca, &attr);
+	if (ret) {
+		xa_erase(&qp->comp_actions, attr.op_mask);
+		return ret;
+	}
+
+	atomic_inc(&ca->usecnt);
+	qp->comp_action_op_mask |= comp_action_ops_covered(attr.op_mask);
+
+	return 0;
+}
+
+DECLARE_UVERBS_NAMED_METHOD(
+	UVERBS_METHOD_QP_ATTACH_COMP_ACTION,
+	UVERBS_ATTR_IDR(UVERBS_ATTR_QP_ATTACH_COMP_ACTION_HANDLE,
+			UVERBS_OBJECT_QP,
+			UVERBS_ACCESS_WRITE,
+			UA_MANDATORY),
+	UVERBS_ATTR_IDR(UVERBS_ATTR_QP_ATTACH_COMP_ACTION_ACTION_HANDLE,
+			UVERBS_OBJECT_COMP_ACTION,
+			UVERBS_ACCESS_READ,
+			UA_MANDATORY),
+	UVERBS_ATTR_FLAGS_IN(UVERBS_ATTR_QP_ATTACH_COMP_ACTION_OP_MASK,
+			     enum ib_uverbs_comp_action_op,
+			     UA_MANDATORY));
+
 DECLARE_UVERBS_NAMED_OBJECT(
 	UVERBS_OBJECT_QP,
 	UVERBS_TYPE_ALLOC_IDR_SZ(sizeof(struct ib_uqp_object), uverbs_free_qp),
 	&UVERBS_METHOD(UVERBS_METHOD_QP_CREATE),
-	&UVERBS_METHOD(UVERBS_METHOD_QP_DESTROY));
+	&UVERBS_METHOD(UVERBS_METHOD_QP_DESTROY),
+	&UVERBS_METHOD(UVERBS_METHOD_QP_ATTACH_COMP_ACTION));
 
 const struct uapi_definition uverbs_def_obj_qp[] = {
 	UAPI_DEF_CHAIN_OBJ_TREE_NAMED(UVERBS_OBJECT_QP,

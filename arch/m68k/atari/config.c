@@ -34,6 +34,8 @@
 #include <linux/platform_device.h>
 #include <linux/usb/isp116x.h>
 #include <linux/module.h>
+#include <linux/string.h>
+#include <net/ethoc.h>
 
 #include <asm/bootinfo.h>
 #include <asm/bootinfo-atari.h>
@@ -46,6 +48,7 @@
 #include <asm/hwtest.h>
 #include <asm/io.h>
 #include <asm/config.h>
+#include <asm/m68060.h>
 
 #include "atari.h"
 
@@ -68,7 +71,7 @@ int atari_rtc_year_offset;
 
 /* local function prototypes */
 static void atari_reset(void);
-static void atari_get_model(char *model);
+static void atari_get_model(char *model, size_t model_size);
 static void atari_get_hardware_list(struct seq_file *m);
 #ifdef CONFIG_HEARTBEAT
 static void atari_heartbeat(int on);
@@ -148,8 +151,11 @@ static int __init atari_switches_setup(char *str)
 	if (!MACH_IS_ATARI)
 		return 0;
 
+	if (!str)
+		return -EINVAL;
+
 	/* copy string to local array, strsep works destructively... */
-	strcpy(switches, str);
+	strscpy(switches, str);
 	atari_switches = 0;
 
 	/* parse the options */
@@ -511,11 +517,7 @@ static void atari_reset(void)
 		unsigned long jmp_addr040 = virt_to_phys(&&jmp_addr_label040);
 		if (CPU_IS_060) {
 			/* 68060: clear PCR to turn off superscalar operation */
-			asm volatile ("\n"
-				"	.chip 68060\n"
-				"	movec %0,%%pcr\n"
-				"	.chip 68k"
-				: : "d" (0));
+			m68060_set_pcr(0);
 		}
 
 		asm volatile ("\n"
@@ -564,39 +566,31 @@ static void atari_reset(void)
 }
 
 
-static void atari_get_model(char *model)
+static void atari_get_model(char *model, size_t model_size)
 {
-	strcpy(model, "Atari ");
+	const char *name;
+
 	switch (atari_mch_cookie >> 16) {
 	case ATARI_MCH_ST:
-		if (ATARIHW_PRESENT(MSTE_CLK))
-			strcat(model, "Mega ST");
-		else
-			strcat(model, "ST");
+		name = ATARIHW_PRESENT(MSTE_CLK) ? "Mega ST" : "ST";
 		break;
 	case ATARI_MCH_STE:
-		if (MACH_IS_MSTE)
-			strcat(model, "Mega STE");
-		else
-			strcat(model, "STE");
+		name = MACH_IS_MSTE ? "Mega STE" : "STE";
 		break;
 	case ATARI_MCH_TT:
-		if (MACH_IS_MEDUSA)
-			/* Medusa has TT _MCH cookie */
-			strcat(model, "Medusa");
-		else
-			strcat(model, "TT");
+		/* Medusa has TT _MCH cookie */
+		name = MACH_IS_MEDUSA ? "Medusa" : "TT";
 		break;
 	case ATARI_MCH_FALCON:
-		strcat(model, "Falcon");
-		if (MACH_IS_AB40)
-			strcat(model, " (with Afterburner040)");
+		name = MACH_IS_AB40 ? "Falcon (with Afterburner040)" : "Falcon";
 		break;
 	default:
-		sprintf(model + strlen(model), "(unknown mach cookie 0x%lx)",
-			atari_mch_cookie);
-		break;
+		snprintf(model, model_size, "Atari (unknown mach cookie 0x%lx)",
+			 atari_mch_cookie);
+		return;
 	}
+
+	snprintf(model, model_size, "Atari %s", name);
 }
 
 
@@ -748,6 +742,62 @@ static struct platform_device *atari_ethernat_devices[] __initdata = {
 };
 #endif /* CONFIG_ATARI_ETHERNAT */
 
+#ifdef CONFIG_ATARI_SVETHLANA
+/*
+ * SVEthLANa: OpenCores 10/100 Mbps Ethernet MAC in the SuperVidel FPGA,
+ * handled by the ethoc driver. Requires SuperVidel firmware version 10
+ * or newer (Ethernet DMA).
+ *
+ * The MAC can only DMA within the SuperVidel DDR RAM, so the packet
+ * buffers are carved out of the top of the DDR; the framebuffer lives
+ * at the bottom.
+ */
+
+#define ATARI_SVETHLANA_PHYS_ADDR	0x80012000
+#define ATARI_SVETHLANA_IRQ		141	/* vector 0xc5 */
+
+#define ATARI_SV_VERSION_PHYS_ADDR	0x8001007c
+#define ATARI_SV_DDR_END		0xa8000000
+/* 128 packet buffers of 1536 bytes each, the maximum ethoc supports */
+#define SVETHLANA_BUF_SIZE		(128 * 1536)
+
+static struct resource svethlana_resources[] = {
+	[0] = {
+		.name	= "ethoc-regs",
+		.start	= ATARI_SVETHLANA_PHYS_ADDR,
+		.end	= ATARI_SVETHLANA_PHYS_ADDR + 0x7ff,
+		.flags	= IORESOURCE_MEM,
+	},
+	[1] = {
+		.name	= "ethoc-buf",
+		.start	= ATARI_SV_DDR_END - SVETHLANA_BUF_SIZE,
+		.end	= ATARI_SV_DDR_END - 1,
+		.flags	= IORESOURCE_MEM,
+	},
+	[2] = {
+		.name	= "ethoc-irq",
+		.start	= ATARI_SVETHLANA_IRQ,
+		.end	= ATARI_SVETHLANA_IRQ,
+		.flags	= IORESOURCE_IRQ,
+	},
+};
+
+static struct ethoc_platform_data svethlana_platform_data = {
+	.phy_id		= -1,
+	.big_endian	= true,
+};
+
+static struct platform_device svethlana_device = {
+	.name		= "ethoc",
+	.id		= -1,
+	.num_resources	= ARRAY_SIZE(svethlana_resources),
+	.resource	= svethlana_resources,
+	.dev		= {
+		.platform_data	= &svethlana_platform_data,
+	},
+};
+#endif /* CONFIG_ATARI_SVETHLANA */
+
 #ifdef CONFIG_ATARI_ETHERNEC
 /*
  * EtherNEC: RTL8019 (NE2000 compatible) Ethernet chipset,
@@ -889,6 +939,24 @@ static int __init atari_platform_init(void)
 						ARRAY_SIZE(atari_ethernat_devices));
 		}
 		iounmap(enatc_virt);
+	}
+#endif
+
+#ifdef CONFIG_ATARI_SVETHLANA
+	{
+		int error;
+		void __iomem *sv_version;
+
+		sv_version = ioremap(ATARI_SV_VERSION_PHYS_ADDR, 4);
+		if (sv_version) {
+			if (hwreg_present(sv_version) &&
+			    (__raw_readl(sv_version) & 0x3ff) >= 10) {
+				error = platform_device_register(&svethlana_device);
+				if (error && !rv)
+					rv = error;
+			}
+			iounmap(sv_version);
+		}
 	}
 #endif
 

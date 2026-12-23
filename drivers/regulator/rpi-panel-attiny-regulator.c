@@ -249,7 +249,13 @@ static int attiny_i2c_read(struct i2c_client *client, u8 reg, unsigned int *buf)
 	msgs[0].len = ARRAY_SIZE(addr_buf);
 	msgs[0].buf = addr_buf;
 
+	/*
+	 * The first transfer after a power-up of the host usually fails on
+	 * (at least) some TI boards, so retry the transfer on failure.
+	 */
 	ret = i2c_transfer(client->adapter, msgs, ARRAY_SIZE(msgs));
+	if (ret != ARRAY_SIZE(msgs))
+		ret = i2c_transfer(client->adapter, msgs, ARRAY_SIZE(msgs));
 	if (ret != ARRAY_SIZE(msgs))
 		return -EIO;
 
@@ -283,7 +289,7 @@ static int attiny_i2c_probe(struct i2c_client *i2c)
 	unsigned int data;
 	int ret;
 
-	state = devm_kzalloc(&i2c->dev, sizeof(*state), GFP_KERNEL);
+	state = devm_kzalloc_obj(&i2c->dev, *state);
 	if (!state)
 		return -ENOMEM;
 
@@ -320,6 +326,8 @@ static int attiny_i2c_probe(struct i2c_client *i2c)
 	msleep(30);
 	regmap_write(regmap, REG_PWM, 0);
 
+	state->regmap = regmap;
+
 	config.dev = &i2c->dev;
 	config.regmap = regmap;
 	config.of_node = i2c->dev.of_node;
@@ -334,8 +342,6 @@ static int attiny_i2c_probe(struct i2c_client *i2c)
 
 	props.type = BACKLIGHT_RAW;
 	props.max_brightness = 0xff;
-
-	state->regmap = regmap;
 
 	bl = devm_backlight_device_register(&i2c->dev, dev_name(&i2c->dev),
 					    &i2c->dev, state, &attiny_bl,

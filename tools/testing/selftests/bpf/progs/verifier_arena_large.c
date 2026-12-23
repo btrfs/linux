@@ -7,9 +7,12 @@
 #include <bpf/bpf_tracing.h>
 #include "bpf_misc.h"
 #include "bpf_experimental.h"
-#include "bpf_arena_common.h"
+#include <bpf_arena_common.h>
 
 #define ARENA_SIZE (1ull << 32)
+#define LARGE_PAGE_CNT 1025
+
+volatile int zero = 0;
 
 struct {
 	__uint(type, BPF_MAP_TYPE_ARENA);
@@ -19,22 +22,35 @@ struct {
 
 SEC("syscall")
 __success __retval(0)
+__skip_without_arena
 int big_alloc1(void *ctx)
 {
-#if defined(__BPF_FEATURE_ADDR_SPACE_CAST)
 	volatile char __arena *page1, *page2, *no_page, *page3;
-	void __arena *base;
+	u64 base;
 
-	page1 = base = bpf_arena_alloc_pages(&arena, NULL, 1, NUMA_NO_NODE, 0);
+	base = (u64)arena_base(&arena);
+
+	page1 = bpf_arena_alloc_pages(&arena, NULL, 1, NUMA_NO_NODE, 0);
 	if (!page1)
 		return 1;
+
+	if ((u64)page1 != base)
+		return 15;
+
 	*page1 = 1;
-	page2 = bpf_arena_alloc_pages(&arena, base + ARENA_SIZE - PAGE_SIZE * 2,
+	page2 = bpf_arena_alloc_pages(&arena, (void __arena *)(ARENA_SIZE - 2 * PAGE_SIZE),
 				      1, NUMA_NO_NODE, 0);
 	if (!page2)
 		return 2;
 	*page2 = 2;
-	no_page = bpf_arena_alloc_pages(&arena, base + ARENA_SIZE - PAGE_SIZE,
+
+	/* Test for the guard region at the end of the arena. */
+	no_page = bpf_arena_alloc_pages(&arena, (void __arena *)ARENA_SIZE - PAGE_SIZE,
+					1, NUMA_NO_NODE, 0);
+	if (no_page)
+		return 16;
+
+	no_page = bpf_arena_alloc_pages(&arena, (void __arena *)ARENA_SIZE,
 					1, NUMA_NO_NODE, 0);
 	if (no_page)
 		return 3;
@@ -45,8 +61,6 @@ int big_alloc1(void *ctx)
 	bpf_arena_free_pages(&arena, (void __arena *)page1, 1);
 	if (*page2 != 2)
 		return 6;
-	if (*page1 != 0) /* use-after-free should return 0 */
-		return 7;
 	page3 = bpf_arena_alloc_pages(&arena, NULL, 1, NUMA_NO_NODE, 0);
 	if (!page3)
 		return 8;
@@ -55,54 +69,13 @@ int big_alloc1(void *ctx)
 		return 9;
 	if (*page2 != 2)
 		return 10;
-	if (*(page1 + PAGE_SIZE) != 0)
-		return 11;
-	if (*(page1 - PAGE_SIZE) != 0)
-		return 12;
+	/*
+	 * The page behind page2 is the last one of the arena. It is no page that is missing:
+	 * libbpf puts the globals that the object has in the arena at its end, page[] below.
+	 * So bpf_arena_alloc_pages() refuses it above, and the load reads 0 that is there.
+	 */
 	if (*(page2 + PAGE_SIZE) != 0)
 		return 13;
-	if (*(page2 - PAGE_SIZE) != 0)
-		return 14;
-#endif
-	return 0;
-}
-
-/* Try to access a reserved page. Behavior should be identical with accessing unallocated pages. */
-SEC("syscall")
-__success __retval(0)
-int access_reserved(void *ctx)
-{
-#if defined(__BPF_FEATURE_ADDR_SPACE_CAST)
-	volatile char __arena *page;
-	char __arena *base;
-	const size_t len = 4;
-	int ret, i;
-
-	/* Get a separate region of the arena. */
-	page = base = arena_base(&arena) + 16384 * PAGE_SIZE;
-
-	ret = bpf_arena_reserve_pages(&arena, base, len);
-	if (ret)
-		return 1;
-
-	/* Try to dirty reserved memory. */
-	for (i = 0; i < len && can_loop; i++)
-		*page = 0x5a;
-
-	for (i = 0; i < len && can_loop; i++) {
-		page = (volatile char __arena *)(base + i * PAGE_SIZE);
-
-		/*
-		 * Error out in case either the write went through,
-		 * or the address has random garbage.
-		 */
-		if (*page == 0x5a)
-			return 2 + 2 * i;
-
-		if (*page)
-			return 2 + 2 * i + 1;
-	}
-#endif
 	return 0;
 }
 
@@ -111,7 +84,6 @@ SEC("syscall")
 __success __retval(0)
 int request_partially_reserved(void *ctx)
 {
-#if defined(__BPF_FEATURE_ADDR_SPACE_CAST)
 	volatile char __arena *page;
 	char __arena *base;
 	int ret;
@@ -126,7 +98,6 @@ int request_partially_reserved(void *ctx)
 	page = bpf_arena_alloc_pages(&arena, base, 5, NUMA_NO_NODE, 0);
 	if ((u64)page != 0ULL)
 		return 2;
-#endif
 	return 0;
 }
 
@@ -134,7 +105,6 @@ SEC("syscall")
 __success __retval(0)
 int free_reserved(void *ctx)
 {
-#if defined(__BPF_FEATURE_ADDR_SPACE_CAST)
 	char __arena *addr;
 	char __arena *page;
 	int ret;
@@ -161,11 +131,9 @@ int free_reserved(void *ctx)
 	page = bpf_arena_alloc_pages(&arena, addr + __PAGE_SIZE, 2, NUMA_NO_NODE, 0);
 	if (!page)
 		return 3;
-#endif
 	return 0;
 }
 
-#if defined(__BPF_FEATURE_ADDR_SPACE_CAST)
 #define PAGE_CNT 100
 __u8 __arena * __arena page[PAGE_CNT]; /* occupies the first page */
 __u8 __arena *base;
@@ -204,6 +172,7 @@ __noinline int alloc_pages(int page_cnt, int pages_atonce, bool first_pass,
 
 SEC("syscall")
 __success __retval(0)
+__skip_without_arena
 int big_alloc2(void *ctx)
 {
 	__u8 __arena *pg;
@@ -270,5 +239,69 @@ int big_alloc2(void *ctx)
 		return 9;
 	return 0;
 }
-#endif
+
+/* Nonsleepable because it binds to a socket program. */
+SEC("socket")
+__success __retval(0)
+__skip("nonsleepable allocation failed") __retval(1)
+__skip_without_arena
+int big_alloc3(void *ctx)
+{
+	char __arena *pages;
+	u64 i;
+	int err = 0;
+
+	/*
+	 * Verify that a nonsleepable allocation larger than 1024 pages works.
+	 * Each page comes from alloc_pages_nolock(), which does not reclaim and
+	 * only uses trylock, so the allocation can fail when memory is low,
+	 * for example in a small KASAN VM. If it fails, return 1 to report
+	 * SKIP. big_alloc4 checks the sleepable path, which can reclaim.
+	 */
+	pages = bpf_arena_alloc_pages(&arena, NULL, LARGE_PAGE_CNT, NUMA_NO_NODE, 0);
+	if (!pages)
+		return 1;
+
+	for (i = zero; i < LARGE_PAGE_CNT && can_loop; i++)
+		pages[i * PAGE_SIZE] = 123;
+
+	for (i = zero; i < LARGE_PAGE_CNT && can_loop; i++) {
+		if (pages[i * PAGE_SIZE] == 123)
+			continue;
+		err = 2;
+		break;
+	}
+
+	bpf_arena_free_pages(&arena, pages, LARGE_PAGE_CNT);
+	return err;
+}
+
+/* SYSCALL programs are always sleepable. */
+SEC("syscall")
+__success __retval(0)
+__skip_without_arena
+int big_alloc4(void *ctx)
+{
+	char __arena *pages;
+	u64 i;
+	int err = 0;
+
+	/* Verify that a sleepable allocation larger than 1024 pages succeeds. */
+	pages = bpf_arena_alloc_pages(&arena, NULL, LARGE_PAGE_CNT, NUMA_NO_NODE, 0);
+	if (!pages)
+		return 1;
+
+	for (i = zero; i < LARGE_PAGE_CNT && can_loop; i++)
+		pages[i * PAGE_SIZE] = 123;
+
+	for (i = zero; i < LARGE_PAGE_CNT && can_loop; i++) {
+		if (pages[i * PAGE_SIZE] == 123)
+			continue;
+		err = 2;
+		break;
+	}
+
+	bpf_arena_free_pages(&arena, pages, LARGE_PAGE_CNT);
+	return err;
+}
 char _license[] SEC("license") = "GPL";

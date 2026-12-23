@@ -123,6 +123,19 @@ static void cx231xx_audio_isocirq(struct urb *urb)
 			if (!length)
 				continue;
 
+			/*
+			 * snd_cx231xx_capture_open() constrains the buffer to
+			 * hold at least two packets, so this cannot happen for
+			 * a conforming device. Drop the packet rather than
+			 * overrun the single wrap below.
+			 */
+			if (unlikely(length > runtime->buffer_size)) {
+				dev_err_ratelimited(dev->dev,
+						    "audio packet of %d frames exceeds %lu-frame buffer, dropping\n",
+						    length, runtime->buffer_size);
+				continue;
+			}
+
 			oldptr = dev->adev.hwptr_done_capture;
 			if (oldptr + length >= runtime->buffer_size) {
 				unsigned int cnt;
@@ -204,7 +217,7 @@ static void cx231xx_audio_bulkirq(struct urb *urb)
 		runtime = substream->runtime;
 		stride = runtime->frame_bits >> 3;
 
-		if (1) {
+		if (urb->actual_length / stride <= runtime->buffer_size) {
 			unsigned long flags;
 			int length = urb->actual_length /
 				     stride;
@@ -424,6 +437,18 @@ static int snd_cx231xx_capture_open(struct snd_pcm_substream *substream)
 
 	runtime->hw = snd_cx231xx_hw_capture;
 
+	/*
+	 * The URB callbacks wrap the ring buffer once per packet and advance
+	 * the position by the packet, which only works when the buffer holds
+	 * more than one packet. max_pkt_size was set by the alternate setting
+	 * above, so bound the buffer by two packets here.
+	 */
+	ret = snd_pcm_hw_constraint_minmax(runtime,
+					   SNDRV_PCM_HW_PARAM_BUFFER_BYTES,
+					   2 * dev->adev.max_pkt_size, UINT_MAX);
+	if (ret < 0)
+		return ret;
+
 	mutex_lock(&dev->lock);
 	/* inform hardware to start streaming */
 	ret = cx231xx_capture_start(dev, 1, Audio);
@@ -442,6 +467,11 @@ static int snd_cx231xx_pcm_close(struct snd_pcm_substream *substream)
 {
 	int ret;
 	struct cx231xx *dev = snd_pcm_substream_chip(substream);
+
+	if (!dev) {
+		pr_err("cx231xx: called with null device\n");
+		return -ENODEV;
+	}
 
 	dev_dbg(dev->dev, "closing device\n");
 
@@ -576,12 +606,19 @@ static int cx231xx_audio_init(struct cx231xx *dev)
 	dev_dbg(dev->dev,
 		"probing for cx231xx non standard usbaudio\n");
 
+	/*
+	 * Extension init errors are ignored by the cx231xx core, so fini()
+	 * must be safe even if initialization fails part way through.
+	 */
+	spin_lock_init(&adev->slock);
+	INIT_WORK(&dev->wq_trigger, audio_trigger);
+	atomic_set(&dev->stream_started, 0);
+
 	err = snd_card_new(dev->dev, index[devnr], "Cx231xx Audio",
 			   THIS_MODULE, 0, &card);
 	if (err < 0)
 		return err;
 
-	spin_lock_init(&adev->slock);
 	err = snd_pcm_new(card, "Cx231xx Audio", 0, 0, 1, &pcm);
 	if (err < 0)
 		goto err_free_card;
@@ -595,8 +632,6 @@ static int cx231xx_audio_init(struct cx231xx *dev)
 	strscpy(card->driver, "Cx231xx-Audio", sizeof(card->driver));
 	strscpy(card->shortname, "Cx231xx Audio", sizeof(card->shortname));
 	strscpy(card->longname, "Conexant cx231xx Audio", sizeof(card->longname));
-
-	INIT_WORK(&dev->wq_trigger, audio_trigger);
 
 	err = snd_card_register(card);
 	if (err < 0)
@@ -651,8 +686,10 @@ static int cx231xx_audio_init(struct cx231xx *dev)
 
 err_free_pkt_size:
 	kfree(adev->alt_max_pkt_size);
+	adev->alt_max_pkt_size = NULL;
 err_free_card:
 	snd_card_free(card);
+	adev->sndcard = NULL;
 
 	return err;
 }
@@ -668,6 +705,8 @@ static int cx231xx_audio_fini(struct cx231xx *dev)
 		   doesn't have analog audio support at all) */
 		return 0;
 	}
+
+	disable_work_sync(&dev->wq_trigger);
 
 	if (dev->adev.sndcard) {
 		snd_card_free_when_closed(dev->adev.sndcard);

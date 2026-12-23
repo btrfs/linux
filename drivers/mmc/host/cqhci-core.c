@@ -279,6 +279,14 @@ static void __cqhci_enable(struct cqhci_host *cq_host)
 	cqhci_writel(cq_host, upper_32_bits(cq_host->desc_dma_base),
 		     CQHCI_TDLBAU);
 
+	if (cq_host->cit) {
+		u32 ssc1 = cqhci_readl(cq_host, CQHCI_SSC1);
+
+		ssc1 &= ~CQHCI_SSC1_CIT_MASK;
+		ssc1 |= FIELD_PREP(CQHCI_SSC1_CIT_MASK, cq_host->cit);
+		cqhci_writel(cq_host, ssc1, CQHCI_SSC1);
+	}
+
 	cqhci_writel(cq_host, cq_host->rca, CQHCI_SSC2);
 
 	cqhci_set_irqs(cq_host, 0);
@@ -484,11 +492,11 @@ void cqhci_set_tran_desc(u8 *desc, dma_addr_t addr, int len, bool end,
 {
 	__le32 *attr = (__le32 __force *)desc;
 
-	*attr = (CQHCI_VALID(1) |
-		 CQHCI_END(end ? 1 : 0) |
-		 CQHCI_INT(0) |
-		 CQHCI_ACT(0x4) |
-		 CQHCI_DAT_LENGTH(len));
+	*attr = cpu_to_le32((CQHCI_VALID(1) |
+			     CQHCI_END(end ? 1 : 0) |
+			     CQHCI_INT(0) |
+			     CQHCI_ACT(0x4) |
+			     CQHCI_DAT_LENGTH(len)));
 
 	if (dma64) {
 		__le64 *dataddr = (__le64 __force *)(desc + 4);
@@ -542,7 +550,7 @@ static int cqhci_prep_tran_desc(struct mmc_request *mrq,
 static void cqhci_prep_dcmd_desc(struct mmc_host *mmc,
 				   struct mmc_request *mrq)
 {
-	u64 *task_desc = NULL;
+	__le64 *task_desc = NULL;
 	u64 data = 0;
 	u8 resp_type;
 	u8 *desc;
@@ -574,7 +582,7 @@ static void cqhci_prep_dcmd_desc(struct mmc_host *mmc,
 		 CQHCI_CMD_TIMING(timing) | CQHCI_RESP_TYPE(resp_type));
 	if (cq_host->ops->update_dcmd_desc)
 		cq_host->ops->update_dcmd_desc(mmc, mrq, &data);
-	*task_desc |= data;
+	*task_desc |= cpu_to_le64(data);
 	desc = (u8 *)task_desc;
 	pr_debug("%s: cqhci: dcmd: cmd: %d timing: %d resp: %d\n",
 		 mmc_hostname(mmc), mrq->cmd->opcode, timing, resp_type);
@@ -819,8 +827,7 @@ static void cqhci_finish_mrq(struct mmc_host *mmc, unsigned int tag)
 	mmc_cqe_request_done(mmc, mrq);
 }
 
-irqreturn_t cqhci_irq(struct mmc_host *mmc, u32 intmask, int cmd_error,
-		      int data_error)
+irqreturn_t cqhci_irq(struct mmc_host *mmc, int cmd_error, int data_error)
 {
 	u32 status;
 	unsigned long tag = 0, comp_status;
@@ -1148,7 +1155,7 @@ struct cqhci_host *cqhci_pltfm_init(struct platform_device *pdev)
 		return ERR_PTR(-EINVAL);
 	}
 
-	cq_host = devm_kzalloc(&pdev->dev, sizeof(*cq_host), GFP_KERNEL);
+	cq_host = devm_kzalloc_obj(&pdev->dev, *cq_host);
 	if (!cq_host)
 		return ERR_PTR(-ENOMEM);
 	cq_host->mmio = devm_ioremap(&pdev->dev,
@@ -1163,6 +1170,41 @@ struct cqhci_host *cqhci_pltfm_init(struct platform_device *pdev)
 	return cq_host;
 }
 EXPORT_SYMBOL(cqhci_pltfm_init);
+
+static void cqhci_init_cit(struct cqhci_host *cq_host)
+{
+	u32 cap, itcfmul, itcfval;
+	u64 cit;
+
+	if (!cq_host->cit_ns)
+		return;
+
+	cap = cqhci_readl(cq_host, CQHCI_CAP);
+	itcfmul = CQHCI_ITCFMUL(cap);
+	itcfval = CQHCI_ITCFVAL(cap);
+
+	/* ITCFMUL: 0 = 1 kHz, 1 = 10 kHz, ..., 4 = 10 MHz, others reserved */
+	if (itcfmul > 4 || !itcfval) {
+		pr_warn("%s: cqhci: internal timer clock frequency not available (CAP 0x%08x), CIT not set\n",
+			mmc_hostname(cq_host->mmc), cap);
+		return;
+	}
+
+	/*
+	 * ITCF in kHz is int_pow(10, itcfmul) * itcfval, so kHz * ns / 10^6
+	 * gives the number of cycles. Round up so that the idle time is never
+	 * shorter than requested.
+	 */
+	cit = DIV_ROUND_UP_ULL(int_pow(10, itcfmul) * itcfval * cq_host->cit_ns,
+			       USEC_PER_SEC);
+	if (cit > FIELD_MAX(CQHCI_SSC1_CIT_MASK)) {
+		pr_warn("%s: cqhci: CIT %u ns out of range, CIT not set\n",
+			mmc_hostname(cq_host->mmc), cq_host->cit_ns);
+		return;
+	}
+
+	cq_host->cit = cit;
+}
 
 static unsigned int cqhci_ver_major(struct cqhci_host *cq_host)
 {
@@ -1194,8 +1236,8 @@ int cqhci_init(struct cqhci_host *cq_host, struct mmc_host *mmc,
 	if (mmc->caps2 & MMC_CAP2_CQE_DCMD)
 		mmc->cqe_qdepth -= 1;
 
-	cq_host->slot = devm_kcalloc(mmc_dev(mmc), cq_host->num_slots,
-				     sizeof(*cq_host->slot), GFP_KERNEL);
+	cq_host->slot = devm_kzalloc_objs(mmc_dev(mmc), *cq_host->slot,
+					  cq_host->num_slots);
 	if (!cq_host->slot) {
 		err = -ENOMEM;
 		goto out_err;
@@ -1207,6 +1249,8 @@ int cqhci_init(struct cqhci_host *cq_host, struct mmc_host *mmc,
 		       mmc_hostname(mmc));
 		goto out_err;
 	}
+
+	cqhci_init_cit(cq_host);
 
 	spin_lock_init(&cq_host->lock);
 

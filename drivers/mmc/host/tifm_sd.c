@@ -193,9 +193,7 @@ static void tifm_sd_transfer_data(struct tifm_sd *host)
 
 		pg = sg_page(&sg[host->sg_pos]) + (off >> PAGE_SHIFT);
 		p_off = offset_in_page(off);
-		p_cnt = PAGE_SIZE - p_off;
-		p_cnt = min(p_cnt, cnt);
-		p_cnt = min(p_cnt, t_size);
+		p_cnt = min3(PAGE_SIZE - p_off, cnt, t_size);
 
 		if (r_data->flags & MMC_DATA_READ)
 			tifm_sd_read_fifo(host, pg, p_off, p_cnt);
@@ -778,12 +776,24 @@ static void tifm_sd_end_cmd(struct work_struct *t)
 static void tifm_sd_abort(struct timer_list *t)
 {
 	struct tifm_sd *host = timer_container_of(host, t, timer);
+	struct tifm_dev *sock = host->dev;
+	unsigned int opcode, cmd_flags;
+	unsigned long flags;
+
+	spin_lock_irqsave(&sock->lock, flags);
+	if (!host->req || host->eject) {
+		spin_unlock_irqrestore(&sock->lock, flags);
+		return;
+	}
+	opcode = host->req->cmd->opcode;
+	cmd_flags = host->cmd_flags;
+	spin_unlock_irqrestore(&sock->lock, flags);
 
 	pr_err("%s : card failed to respond for a long period of time "
 	       "(%x, %x)\n",
-	       dev_name(&host->dev->dev), host->req->cmd->opcode, host->cmd_flags);
+	       dev_name(&sock->dev), opcode, cmd_flags);
 
-	tifm_eject(host->dev);
+	tifm_eject(sock);
 }
 
 static void tifm_sd_ios(struct mmc_host *mmc, struct mmc_ios *ios)
@@ -1043,9 +1053,10 @@ static int tifm_sd_resume(struct tifm_dev *sock)
 
 #endif /* CONFIG_PM */
 
-static struct tifm_device_id tifm_sd_id_tbl[] = {
+static const struct tifm_device_id tifm_sd_id_tbl[] = {
 	{ TIFM_TYPE_SD }, { }
 };
+MODULE_DEVICE_TABLE(tifm, tifm_sd_id_tbl);
 
 static struct tifm_driver tifm_sd_driver = {
 	.driver = {
@@ -1072,7 +1083,6 @@ static void __exit tifm_sd_exit(void)
 MODULE_AUTHOR("Alex Dubov");
 MODULE_DESCRIPTION("TI FlashMedia SD driver");
 MODULE_LICENSE("GPL");
-MODULE_DEVICE_TABLE(tifm, tifm_sd_id_tbl);
 MODULE_VERSION(DRIVER_VERSION);
 
 module_init(tifm_sd_init);

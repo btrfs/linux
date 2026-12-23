@@ -7,7 +7,8 @@ $schema: http://devicetree.org/meta-schemas/core.yaml#
 title: Qualcomm Technologies, Inc. SA87755P Display MDSS
 
 maintainers:
-  - Mahadevan <quic_mahap@quicinc.com>
+  - Dmitry Baryshkov <lumag@kernel.org>
+  - Rob Clark <robin.clark@oss.qualcomm.com>
 
 description:
   SA8775P MSM Mobile Display Subsystem(MDSS), which encapsulates sub-blocks like
@@ -200,9 +201,11 @@ examples:
                   <0x0aec2000 0x1c8>;
 
             clocks = <&dispcc0 MDSS_DISP_CC_MDSS_DPTX0_AUX_CLK>,
-                     <&dispcc0 MDSS_DISP_CC_MDSS_AHB_CLK>;
+                     <&dispcc0 MDSS_DISP_CC_MDSS_AHB_CLK>,
+                     <&gcc GCC_EDP_REF_CLKREF_EN>;
             clock-names = "aux",
-                          "cfg_ahb";
+                          "cfg_ahb",
+                          "ref";
 
             #clock-cells = <1>;
             #phy-cells = <0>;

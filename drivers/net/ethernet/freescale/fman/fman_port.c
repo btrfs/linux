@@ -1297,7 +1297,7 @@ int fman_port_config(struct fman_port *port, struct fman_port_params *params)
 	int err;
 
 	/* Allocate the FM driver's parameters structure */
-	port->cfg = kzalloc(sizeof(*port->cfg), GFP_KERNEL);
+	port->cfg = kzalloc_obj(*port->cfg);
 	if (!port->cfg)
 		return -EINVAL;
 
@@ -1684,7 +1684,12 @@ EXPORT_SYMBOL(fman_port_enable);
  */
 struct fman_port *fman_port_bind(struct device *dev)
 {
-	return (struct fman_port *)(dev_get_drvdata(get_device(dev)));
+	struct fman_port *port = dev_get_drvdata(get_device(dev));
+
+	if (!port)
+		put_device(dev);
+
+	return port;
 }
 EXPORT_SYMBOL(fman_port_bind);
 
@@ -1753,7 +1758,7 @@ static int fman_port_probe(struct platform_device *of_dev)
 	u16 port_speed;
 	u8 port_id;
 
-	port = kzalloc(sizeof(*port), GFP_KERNEL);
+	port = kzalloc_obj(*port);
 	if (!port)
 		return -ENOMEM;
 

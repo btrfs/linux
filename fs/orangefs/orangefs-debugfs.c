@@ -181,13 +181,28 @@ static int cdm_element_count;
 static struct client_debug_mask client_debug_mask;
 
 /*
- * Used to protect data in ORANGEFS_KMOD_DEBUG_FILE and
- * ORANGEFS_KMOD_DEBUG_FILE.
+ * Protects the debugfs file contents, cdm_array, and cdm_element_count.
+ * Do not hold it across service_operation() or debugfs_remove().
  */
 static DEFINE_MUTEX(orangefs_debug_lock);
 
 /* Used to protect data in ORANGEFS_KMOD_DEBUG_HELP_FILE */
 static DEFINE_MUTEX(orangefs_help_file_lock);
+
+static void orangefs_free_cdm_array(void)
+{
+	int i;
+
+	lockdep_assert_held(&orangefs_debug_lock);
+
+	if (cdm_array) {
+		for (i = 0; i < cdm_element_count; i++)
+			kfree(cdm_array[i].keyword);
+		kfree(cdm_array);
+	}
+	cdm_array = NULL;
+	cdm_element_count = 0;
+}
 
 /*
  * initialize kmod debug operations, create orangefs debugfs dir and
@@ -238,15 +253,16 @@ void orangefs_debugfs_init(int debug_mask)
 static void orangefs_kernel_debug_init(void)
 {
 	static char k_buffer[ORANGEFS_MAX_DEBUG_STRING_LEN] = { };
+	ssize_t len =
+		strscpy(k_buffer, kernel_debug_string, sizeof(k_buffer) - 1);
 
-	gossip_debug(GOSSIP_DEBUGFS_DEBUG, "%s: start\n", __func__);
-
-	if (strlen(kernel_debug_string) + 1 < ORANGEFS_MAX_DEBUG_STRING_LEN) {
-		strcpy(k_buffer, kernel_debug_string);
-		strcat(k_buffer, "\n");
+	if (len > 0) {
+		k_buffer[len] = '\n';
+		k_buffer[len + 1] = '\0';
 	} else {
-		strcpy(k_buffer, "none\n");
-		pr_info("%s: overflow 1!\n", __func__);
+		strscpy(k_buffer, "none\n");
+		if (len <0)
+			pr_info("%s: overflow 1!\n", __func__);
 	}
 
 	debugfs_create_file_aux_num(ORANGEFS_KMOD_DEBUG_FILE, 0444, debug_dir, k_buffer,
@@ -259,6 +275,9 @@ void orangefs_debugfs_cleanup(void)
 	debugfs_remove_recursive(debug_dir);
 	kfree(debug_help_string);
 	debug_help_string = NULL;
+	mutex_lock(&orangefs_debug_lock);
+	orangefs_free_cdm_array();
+	mutex_unlock(&orangefs_debug_lock);
 }
 
 /* open ORANGEFS_KMOD_DEBUG_HELP_FILE */
@@ -336,17 +355,17 @@ static int help_show(struct seq_file *m, void *v)
  */
 static void orangefs_client_debug_init(void)
 {
-
 	static char c_buffer[ORANGEFS_MAX_DEBUG_STRING_LEN] = { };
+	ssize_t len =
+		strscpy(c_buffer, client_debug_string, sizeof(c_buffer) - 1);
 
-	gossip_debug(GOSSIP_DEBUGFS_DEBUG, "%s: start\n", __func__);
-
-	if (strlen(client_debug_string) + 1 < ORANGEFS_MAX_DEBUG_STRING_LEN) {
-		strcpy(c_buffer, client_debug_string);
-		strcat(c_buffer, "\n");
+	if (len > 0) {
+		c_buffer[len] = '\n';
+		c_buffer[len + 1] = '\0';
 	} else {
-		strcpy(c_buffer, "none\n");
-		pr_info("%s: overflow! 2\n", __func__);
+		strscpy(c_buffer, "none\n");
+		if (len <0)
+			pr_info("%s: overflow! 2\n", __func__);
 	}
 
 	client_debug_dentry = debugfs_create_file_aux_num(
@@ -440,7 +459,7 @@ static ssize_t orangefs_debug_write(struct file *file,
 		count = ORANGEFS_MAX_DEBUG_STRING_LEN;
 	}
 
-	buf = memdup_user_nul(ubuf, count - 1);
+	buf = memdup_user_nul(ubuf, count);
 	if (IS_ERR(buf)) {
 		gossip_debug(GOSSIP_DEBUGFS_DEBUG,
 			     "%s: memdup_user_nul failed!\n",
@@ -449,6 +468,7 @@ static ssize_t orangefs_debug_write(struct file *file,
 		buf = NULL;
 		goto out;
 	}
+	strim(buf);
 
 	/*
 	 * Map the keyword string from userspace into a valid debug mask.
@@ -475,9 +495,16 @@ static ssize_t orangefs_debug_write(struct file *file,
 			goto out;
 		}
 
+		mutex_lock(&orangefs_debug_lock);
+		if (!cdm_array) {
+			mutex_unlock(&orangefs_debug_lock);
+			rc = -EINVAL;
+			goto out;
+		}
 		debug_string_to_mask(buf, &c_mask, 1);
 		debug_mask_to_string(&c_mask, 1);
 		debug_string = client_debug_string;
+		mutex_unlock(&orangefs_debug_lock);
 
 		new_op = op_alloc(ORANGEFS_VFS_OP_PARAM);
 		if (!new_op) {
@@ -508,6 +535,8 @@ static ssize_t orangefs_debug_write(struct file *file,
 				     rc);
 
 		op_release(new_op);
+		if (rc)
+			goto out;
 	}
 
 	mutex_lock(&orangefs_debug_lock);
@@ -543,7 +572,10 @@ static int orangefs_prepare_cdm_array(char *debug_array_string)
 	char *cds_delimiter = NULL;
 	int keyword_len = 0;
 
+	lockdep_assert_held(&orangefs_debug_lock);
+
 	gossip_debug(GOSSIP_UTILS_DEBUG, "%s: start\n", __func__);
+	orangefs_free_cdm_array();
 
 	/*
 	 * figure out how many elements the cdm_array needs.
@@ -557,7 +589,7 @@ static int orangefs_prepare_cdm_array(char *debug_array_string)
 		goto out;
 	}
 
-	cdm_array = kcalloc(cdm_element_count, sizeof(*cdm_array), GFP_KERNEL);
+	cdm_array = kzalloc_objs(*cdm_array, cdm_element_count);
 	if (!cdm_array) {
 		rc = -ENOMEM;
 		goto out;
@@ -569,6 +601,7 @@ static int orangefs_prepare_cdm_array(char *debug_array_string)
 		cds_delimiter = strchr(cds_head, '\n');
 		*cds_delimiter = '\0';
 
+		cds_head = skip_spaces(cds_head);
 		keyword_len = strcspn(cds_head, " ");
 
 		cdm_array[i].keyword = kzalloc(keyword_len + 1, GFP_KERNEL);
@@ -597,6 +630,8 @@ static int orangefs_prepare_cdm_array(char *debug_array_string)
 	gossip_debug(GOSSIP_UTILS_DEBUG, "%s: rc:%d:\n", __func__, rc);
 
 out:
+	if (rc < 0)
+		orangefs_free_cdm_array();
 
 	return rc;
 
@@ -726,6 +761,17 @@ static void debug_mask_to_string(void *mask, int type)
 	memset(debug_string, 0, ORANGEFS_MAX_DEBUG_STRING_LEN);
 
 	/*
+	 * cdm_array is installed by ORANGEFS_DEV_CLIENT_STRING.
+	 * ORANGEFS_DEV_DEBUG accepts CLIENT_MASK before that. A client
+	 * that does so would make check_amalgam_keyword() index a NULL
+	 * table. There is nothing to match yet.
+	 */
+	if (type && !cdm_array) {
+		strscpy(client_debug_string, "none");
+		goto out;
+	}
+
+	/*
 	 * Some keywords, like "all" or "verbose", are amalgams of
 	 * numerous other keywords. Make a special check for those
 	 * before grinding through the whole mask only to find out
@@ -748,15 +794,14 @@ static void debug_mask_to_string(void *mask, int type)
 	else if (len)
 		kernel_debug_string[len - 1] = '\0';
 	else if (type)
-		strcpy(client_debug_string, "none");
+		strscpy(client_debug_string, "none");
 	else
-		strcpy(kernel_debug_string, "none");
+		strscpy(kernel_debug_string, "none");
 
 out:
 gossip_debug(GOSSIP_UTILS_DEBUG, "%s: string:%s:\n", __func__, debug_string);
 
 	return;
-
 }
 
 static void do_k_string(void *k_mask, int index)
@@ -775,7 +820,7 @@ static void do_k_string(void *k_mask, int index)
 				strcat(kernel_debug_string, ",");
 			} else {
 				gossip_err("%s: overflow!\n", __func__);
-				strcpy(kernel_debug_string, ORANGEFS_ALL);
+				strscpy(kernel_debug_string, ORANGEFS_ALL);
 				goto out;
 			}
 	}
@@ -802,7 +847,7 @@ static void do_c_string(void *c_mask, int index)
 				strcat(client_debug_string, ",");
 			} else {
 				gossip_err("%s: overflow!\n", __func__);
-				strcpy(client_debug_string, ORANGEFS_ALL);
+				strscpy(client_debug_string, ORANGEFS_ALL);
 				goto out;
 			}
 	}
@@ -838,14 +883,14 @@ static int check_amalgam_keyword(void *mask, int type)
 
 		if ((c_mask->mask1 == cdm_array[client_all_index].mask1) &&
 		    (c_mask->mask2 == cdm_array[client_all_index].mask2)) {
-			strcpy(client_debug_string, ORANGEFS_ALL);
+			strscpy(client_debug_string, ORANGEFS_ALL);
 			rc = 1;
 			goto out;
 		}
 
 		if ((c_mask->mask1 == cdm_array[client_verbose_index].mask1) &&
 		    (c_mask->mask2 == cdm_array[client_verbose_index].mask2)) {
-			strcpy(client_debug_string, ORANGEFS_VERBOSE);
+			strscpy(client_debug_string, ORANGEFS_VERBOSE);
 			rc = 1;
 			goto out;
 		}
@@ -854,7 +899,7 @@ static int check_amalgam_keyword(void *mask, int type)
 		k_mask = (__u64 *) mask;
 
 		if (*k_mask >= s_kmod_keyword_mask_map[k_all_index].mask_val) {
-			strcpy(kernel_debug_string, ORANGEFS_ALL);
+			strscpy(kernel_debug_string, ORANGEFS_ALL);
 			rc = 1;
 			goto out;
 		}
@@ -871,9 +916,10 @@ out:
  */
 static void debug_string_to_mask(char *debug_string, void *mask, int type)
 {
-	char *unchecked_keyword;
 	int i;
 	char *strsep_fodder = kstrdup(debug_string, GFP_KERNEL);
+	char *trimmed;
+	char *token;
 	char *original_pointer;
 	int element_count = 0;
 	struct client_debug_mask *c_mask = NULL;
@@ -891,18 +937,17 @@ static void debug_string_to_mask(char *debug_string, void *mask, int type)
 	}
 
 	original_pointer = strsep_fodder;
-	while ((unchecked_keyword = strsep(&strsep_fodder, ",")))
-		if (strlen(unchecked_keyword)) {
+	while ((token = strsep(&strsep_fodder, ",")) != NULL) {
+		trimmed = strim(token);
+		if (*trimmed) {
 			for (i = 0; i < element_count; i++)
 				if (type)
-					do_c_mask(i,
-						  unchecked_keyword,
-						  &c_mask);
+					do_c_mask(i, trimmed, &c_mask);
 				else
-					do_k_mask(i,
-						  unchecked_keyword,
-						  &k_mask);
+					do_k_mask(i, trimmed, &k_mask);
+
 		}
+	}
 
 	kfree(original_pointer);
 }
@@ -953,6 +998,14 @@ int orangefs_debugfs_new_client_string(void __user *arg)
 {
 	int ret;
 
+	/*
+	 * Several clients can issue this ioctl before any of them sets
+	 * help_string_initialized. Hold the lock across that check and
+	 * the rebuild so a debugfs write cannot walk a table this
+	 * function is freeing or replacing.
+	 */
+	mutex_lock(&orangefs_debug_lock);
+
 	ret = copy_from_user(&client_debug_array_string,
 			     (void __user *)arg,
 			     ORANGEFS_MAX_DEBUG_STRING_LEN);
@@ -960,7 +1013,8 @@ int orangefs_debugfs_new_client_string(void __user *arg)
 	if (ret != 0) {
 		pr_info("%s: CLIENT_STRING: copy_from_user failed\n",
 			__func__);
-		return -EFAULT;
+		ret = -EFAULT;
+		goto out;
 	}
 
 	/*
@@ -986,20 +1040,24 @@ int orangefs_debugfs_new_client_string(void __user *arg)
 		if (ret) {
 			gossip_err("%s: no debug help string \n",
 				   __func__);
-			return ret;
+			goto out;
 		}
 
 	}
 
 	debug_mask_to_string(&client_debug_mask, 1);
+	help_string_initialized++;
+	mutex_unlock(&orangefs_debug_lock);
 
 	debugfs_remove(client_debug_dentry);
 
 	orangefs_client_debug_init();
 
-	help_string_initialized++;
-
 	return 0;
+
+out:
+	mutex_unlock(&orangefs_debug_lock);
+	return ret;
 }
 
 int orangefs_debugfs_new_debug(void __user *arg)
@@ -1034,6 +1092,7 @@ int orangefs_debugfs_new_debug(void __user *arg)
 			kernel_debug_string,
 			(unsigned long long)orangefs_gossip_debug_mask);
 	} else if (mask_info.mask_type == CLIENT_MASK) {
+		mutex_lock(&orangefs_debug_lock);
 		debug_mask_to_string(&mask_info.mask_value,
 				     mask_info.mask_type);
 		pr_info("%s: client debug mask has been modified to"
@@ -1041,6 +1100,7 @@ int orangefs_debugfs_new_debug(void __user *arg)
 			__func__,
 			client_debug_string,
 			llu(mask_info.mask_value));
+		mutex_unlock(&orangefs_debug_lock);
 	} else {
 		gossip_err("Invalid mask type....\n");
 		return -EINVAL;

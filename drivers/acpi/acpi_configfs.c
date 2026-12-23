@@ -91,7 +91,7 @@ static ssize_t acpi_table_aml_read(struct config_item *cfg,
 
 CONFIGFS_BIN_ATTR(acpi_table_, aml, NULL, MAX_ACPI_TABLE_SIZE);
 
-static struct configfs_bin_attribute *acpi_table_bin_attrs[] = {
+static const struct configfs_bin_attribute *const acpi_table_bin_attrs[] = {
 	&acpi_table_attr_aml,
 	NULL,
 };
@@ -199,8 +199,21 @@ static struct configfs_attribute *acpi_table_attrs[] = {
 	NULL,
 };
 
+static void acpi_table_release(struct config_item *cfg)
+{
+	struct acpi_table *table = container_of(cfg, struct acpi_table, cfg);
+
+	/* ACPICA retains the table buffer for possible reload after unload. */
+	kfree(table);
+}
+
+static const struct configfs_item_operations acpi_table_item_ops = {
+	.release = acpi_table_release,
+};
+
 static const struct config_item_type acpi_table_type = {
 	.ct_owner = THIS_MODULE,
+	.ct_item_ops = &acpi_table_item_ops,
 	.ct_bin_attrs = acpi_table_bin_attrs,
 	.ct_attrs = acpi_table_attrs,
 };
@@ -210,7 +223,7 @@ static struct config_item *acpi_table_make_item(struct config_group *group,
 {
 	struct acpi_table *table;
 
-	table = kzalloc(sizeof(*table), GFP_KERNEL);
+	table = kzalloc_obj(*table);
 	if (!table)
 		return ERR_PTR(-ENOMEM);
 
@@ -224,7 +237,8 @@ static void acpi_table_drop_item(struct config_group *group,
 	struct acpi_table *table = container_of(cfg, struct acpi_table, cfg);
 
 	pr_debug("Host-directed Dynamic ACPI Table Unload\n");
-	acpi_unload_table(table->index);
+	if (table->header)
+		acpi_unload_table(table->index);
 	config_item_put(cfg);
 }
 

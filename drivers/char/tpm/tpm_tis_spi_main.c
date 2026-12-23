@@ -22,6 +22,8 @@
 
 #include <linux/acpi.h>
 #include <linux/completion.h>
+#include <linux/delay.h>
+#include <linux/gpio/consumer.h>
 #include <linux/init.h>
 #include <linux/interrupt.h>
 #include <linux/kernel.h>
@@ -38,6 +40,10 @@
 
 #define MAX_SPI_FRAMESIZE 64
 #define SPI_HDRSIZE 4
+
+/* Timings from the SLB9670/SLM9670 datasheets */
+#define SLB9670_RESET_ASSERT_US 2
+#define SLB9670_RESET_READY_MS 60
 
 /*
  * TCG SPI flow control is documented in section 6.4 of the spec[1]. In short,
@@ -267,8 +273,7 @@ static int tpm_tis_spi_probe(struct spi_device *dev)
 	struct tpm_tis_spi_phy *phy;
 	int irq;
 
-	phy = devm_kzalloc(&dev->dev, sizeof(struct tpm_tis_spi_phy),
-			   GFP_KERNEL);
+	phy = devm_kzalloc_obj(&dev->dev, struct tpm_tis_spi_phy);
 	if (!phy)
 		return -ENOMEM;
 
@@ -285,6 +290,24 @@ static int tpm_tis_spi_probe(struct spi_device *dev)
 
 	init_completion(&phy->ready);
 	return tpm_tis_spi_init(dev, phy, irq, &tpm_spi_phy_ops);
+}
+
+static int slb9670_spi_probe(struct spi_device *spi)
+{
+	struct gpio_desc *reset;
+
+	reset = devm_gpiod_get_optional(&spi->dev, "reset", GPIOD_OUT_HIGH);
+	if (IS_ERR(reset))
+		return dev_err_probe(&spi->dev, PTR_ERR(reset),
+				     "failed to get reset GPIO\n");
+	if (reset) {
+		fsleep(SLB9670_RESET_ASSERT_US);
+		gpiod_set_value_cansleep(reset, 0);
+		msleep(SLB9670_RESET_READY_MS);
+	}
+
+	/* call generic probe function */
+	return tpm_tis_spi_probe(spi);
 }
 
 typedef int (*tpm_tis_spi_probe_func)(struct spi_device *);
@@ -307,7 +330,7 @@ static int tpm_tis_spi_driver_probe(struct spi_device *spi)
 	return probe_func(spi);
 }
 
-static SIMPLE_DEV_PM_OPS(tpm_tis_pm, tpm_pm_suspend, tpm_tis_spi_resume);
+static DEFINE_SIMPLE_DEV_PM_OPS(tpm_tis_pm, tpm_pm_suspend, tpm_tis_spi_resume);
 
 static void tpm_tis_spi_remove(struct spi_device *dev)
 {
@@ -320,7 +343,7 @@ static void tpm_tis_spi_remove(struct spi_device *dev)
 static const struct spi_device_id tpm_tis_spi_id[] = {
 	{ "attpm20p", (unsigned long)tpm_tis_spi_probe },
 	{ "st33htpm-spi", (unsigned long)tpm_tis_spi_probe },
-	{ "slb9670", (unsigned long)tpm_tis_spi_probe },
+	{ "slb9670", (unsigned long)slb9670_spi_probe },
 	{ "tpm_tis_spi", (unsigned long)tpm_tis_spi_probe },
 	{ "tpm_tis-spi", (unsigned long)tpm_tis_spi_probe },
 	{ "cr50", (unsigned long)cr50_spi_probe },
@@ -331,7 +354,7 @@ MODULE_DEVICE_TABLE(spi, tpm_tis_spi_id);
 static const struct of_device_id of_tis_spi_match[] __maybe_unused = {
 	{ .compatible = "atmel,attpm20p", .data = tpm_tis_spi_probe },
 	{ .compatible = "st,st33htpm-spi", .data = tpm_tis_spi_probe },
-	{ .compatible = "infineon,slb9670", .data = tpm_tis_spi_probe },
+	{ .compatible = "infineon,slb9670", .data = slb9670_spi_probe },
 	{ .compatible = "tcg,tpm_tis-spi", .data = tpm_tis_spi_probe },
 	{ .compatible = "google,cr50", .data = cr50_spi_probe },
 	{}
@@ -347,7 +370,7 @@ MODULE_DEVICE_TABLE(acpi, acpi_tis_spi_match);
 static struct spi_driver tpm_tis_spi_driver = {
 	.driver = {
 		.name = "tpm_tis_spi",
-		.pm = &tpm_tis_pm,
+		.pm = pm_sleep_ptr(&tpm_tis_pm),
 		.of_match_table = of_match_ptr(of_tis_spi_match),
 		.acpi_match_table = ACPI_PTR(acpi_tis_spi_match),
 		.probe_type = PROBE_PREFER_ASYNCHRONOUS,

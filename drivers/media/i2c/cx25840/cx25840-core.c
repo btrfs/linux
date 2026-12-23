@@ -1280,6 +1280,56 @@ void cx25840_std_setup(struct i2c_client *client)
 
 /* ----------------------------------------------------------------------- */
 
+/* Program the audio decoder's preferred mode (0x809 [3:0]) for audmode */
+static int set_pref_mode(struct i2c_client *client, u32 audmode, bool radio)
+{
+	if (radio) {
+		/* FM radio is mono or stereo; anything but mono means stereo */
+		cx25840_and_or(client, 0x809, ~0xf,
+			       audmode == V4L2_TUNER_MODE_MONO ? 0x00 : 0x04);
+		return 0;
+	}
+
+	switch (audmode) {
+	case V4L2_TUNER_MODE_MONO:
+		/*
+		 * mono      -> mono
+		 * stereo    -> mono
+		 * bilingual -> lang1
+		 */
+		cx25840_and_or(client, 0x809, ~0xf, 0x00);
+		break;
+	case V4L2_TUNER_MODE_STEREO:
+	case V4L2_TUNER_MODE_LANG1:
+		/*
+		 * mono      -> mono
+		 * stereo    -> stereo
+		 * bilingual -> lang1
+		 */
+		cx25840_and_or(client, 0x809, ~0xf, 0x04);
+		break;
+	case V4L2_TUNER_MODE_LANG1_LANG2:
+		/*
+		 * mono      -> mono
+		 * stereo    -> stereo
+		 * bilingual -> lang1/lang2
+		 */
+		cx25840_and_or(client, 0x809, ~0xf, 0x07);
+		break;
+	case V4L2_TUNER_MODE_LANG2:
+		/*
+		 * mono      -> mono
+		 * stereo    -> stereo
+		 * bilingual -> lang2
+		 */
+		cx25840_and_or(client, 0x809, ~0xf, 0x01);
+		break;
+	default:
+		return -EINVAL;
+	}
+	return 0;
+}
+
 static void input_change(struct i2c_client *client)
 {
 	struct cx25840_state *state = to_state(i2c_get_clientdata(client));
@@ -1302,7 +1352,27 @@ static void input_change(struct i2c_client *client)
 
 	cx25840_and_or(client, 0x810, ~0x01, 1);
 
-	if (state->radio) {
+	if (state->radio && state->radio_sif_5_5mhz && state->fm_stereo) {
+		/*
+		 * The FM stereo firmware's automatic FM radio system (0xA)
+		 * locks onto the 5.5 MHz sound IF and decodes the stereo
+		 * pilot, with fixed 75 us de-emphasis.  0x809 picks mono or
+		 * stereo.  Don't pulse the soft reset again after this: a
+		 * second restart of the audio core often leaves the stereo
+		 * decoder hissy.
+		 */
+		cx25840_write(client, 0x808, 0xfa);
+		cx25840_write(client, 0x80b, 0x00);
+		set_pref_mode(client, state->radio_audmode, true);
+	} else if (state->radio && state->radio_sif_5_5mhz) {
+		/*
+		 * Standard firmware: forced 5.5 MHz FM (A2-BG standard),
+		 * MONO1, which applies 50 us de-emphasis.  The 4.5 MHz A2-M
+		 * path (75 us) clips broadcast FM deviation.
+		 */
+		cx25840_write(client, 0x808, 0x40);
+		cx25840_write(client, 0x80b, 0x00);
+	} else if (state->radio) {
 		cx25840_write(client, 0x808, 0xf9);
 		cx25840_write(client, 0x80b, 0x00);
 	} else if (std & V4L2_STD_525_60) {
@@ -1356,6 +1426,10 @@ static void input_change(struct i2c_client *client)
 			cx25840_write(client, 0x80b, 0x10);
 		}
 	}
+
+	/* Radio mode may have left 0x809 at its FM setting: restore TV's */
+	if (!state->radio && state->radio_sif_5_5mhz)
+		set_pref_mode(client, state->audmode, false);
 
 	cx25840_and_or(client, 0x810, ~0x01, 0);
 }
@@ -1652,10 +1726,14 @@ static int set_v4lstd(struct i2c_client *client)
 	struct cx25840_state *state = to_state(i2c_get_clientdata(client));
 	u8 fmt = 0;	/* zero is autodetect */
 	u8 pal_m = 0;
+	u8 pal_n = 0;
+	u8 ntsc_j = 0;
+	u8 tmp_reg = 0;
 
 	/* First tests should be against specific std */
 	if (state->std == V4L2_STD_NTSC_M_JP) {
 		fmt = 0x2;
+		ntsc_j = 0x80;
 	} else if (state->std == V4L2_STD_NTSC_443) {
 		fmt = 0x3;
 	} else if (state->std == V4L2_STD_PAL_M) {
@@ -1663,6 +1741,7 @@ static int set_v4lstd(struct i2c_client *client)
 		fmt = 0x5;
 	} else if (state->std == V4L2_STD_PAL_N) {
 		fmt = 0x6;
+		pal_n = 0x40;
 	} else if (state->std == V4L2_STD_PAL_Nc) {
 		fmt = 0x7;
 	} else if (state->std == V4L2_STD_PAL_60) {
@@ -1689,10 +1768,30 @@ static int set_v4lstd(struct i2c_client *client)
 		/* Set format to NTSC-M */
 		cx25840_and_or(client, 0x400, ~0xf, 1);
 		/* Turn off LCOMB */
-		cx25840_and_or(client, 0x47b, ~6, 0);
+		cx25840_and_or(client, 0x47b, ~0x6, 0);
+	} else if (fmt == 0xc) { /* SECAM - Step 9c - toggle CKILLEN */
+		tmp_reg = cx25840_read(client, 0x401);
+		cx25840_and_or(client, 0x401, ~0x20, tmp_reg & 0x20 ? 0x00 : 0x20);
+		cx25840_and_or(client, 0x401, ~0x20, tmp_reg & 0x20 ? 0x20 : 0x00);
 	}
+
 	cx25840_and_or(client, 0x400, ~0xf, fmt);
-	cx25840_and_or(client, 0x403, ~0x3, pal_m);
+
+	if (fmt >= 4 && fmt < 8) {
+		tmp_reg = cx25840_read(client, 0x401);
+		cx25840_and_or(client, 0x401, ~0x40, tmp_reg & 0x40 ? 0x00 : 0x40); /* CAGCEN */
+		cx25840_and_or(client, 0x401, ~0x40, tmp_reg & 0x40 ? 0x40 : 0x00);
+		cx25840_and_or(client, 0x401, ~0x20, tmp_reg & 0x20 ? 0x00 : 0x20); /* CKILLEN */
+		cx25840_and_or(client, 0x401, ~0x20, tmp_reg & 0x20 ? 0x20 : 0x00);
+	}
+
+	if (pal_m)
+		cx25840_and_or(client, 0x403, ~0x3, pal_m);
+	else if (pal_n)         /* cx25840 datasheet table 3-19 */
+		cx25840_and_or(client, 0x403, ~0x40, pal_n);
+	else if (ntsc_j)        /* cx25840 datasheet table 3-19 */
+		cx25840_and_or(client, 0x403, ~0x80, ntsc_j);
+
 	if (is_cx23888(state))
 		cx23888_std_setup(client);
 	else
@@ -1746,6 +1845,7 @@ static int cx25840_s_ctrl(struct v4l2_ctrl *ctrl)
 /* ----------------------------------------------------------------------- */
 
 static int cx25840_set_fmt(struct v4l2_subdev *sd,
+			   const struct v4l2_subdev_client_info *ci,
 			   struct v4l2_subdev_state *sd_state,
 			   struct v4l2_subdev_format *format)
 {
@@ -2264,29 +2364,27 @@ static int cx25840_init(struct v4l2_subdev *sd, u32 val)
 {
 	struct cx25840_state *state = to_state(sd);
 
+	if (!is_cx2584x(state))
+		return -EOPNOTSUPP;
+
 	state->generic_mode = true;
 
-	if (is_cx2584x(state)) {
-		/* set datasheet video output defaults */
-		state->vid_config = CX25840_VCONFIG_FMT_BT656 |
-				    CX25840_VCONFIG_RES_8BIT |
-				    CX25840_VCONFIG_VBIRAW_DISABLED |
-				    CX25840_VCONFIG_ANCDATA_ENABLED |
-				    CX25840_VCONFIG_TASKBIT_ONE |
-				    CX25840_VCONFIG_ACTIVE_HORIZONTAL |
-				    CX25840_VCONFIG_VALID_NORMAL |
-				    CX25840_VCONFIG_HRESETW_NORMAL |
-				    CX25840_VCONFIG_CLKGATE_NONE |
-				    CX25840_VCONFIG_DCMODE_DWORDS |
-				    CX25840_VCONFIG_IDID0S_NORMAL |
-				    CX25840_VCONFIG_VIPCLAMP_DISABLED;
+	/* set datasheet video output defaults */
+	state->vid_config = CX25840_VCONFIG_FMT_BT656 |
+		CX25840_VCONFIG_RES_8BIT |
+		CX25840_VCONFIG_VBIRAW_DISABLED |
+		CX25840_VCONFIG_ANCDATA_ENABLED |
+		CX25840_VCONFIG_TASKBIT_ONE |
+		CX25840_VCONFIG_ACTIVE_HORIZONTAL |
+		CX25840_VCONFIG_VALID_NORMAL |
+		CX25840_VCONFIG_HRESETW_NORMAL |
+		CX25840_VCONFIG_CLKGATE_NONE |
+		CX25840_VCONFIG_DCMODE_DWORDS |
+		CX25840_VCONFIG_IDID0S_NORMAL |
+		CX25840_VCONFIG_VIPCLAMP_DISABLED;
 
-		/* add additional settings */
-		cx25840_vconfig_add(state, val);
-	} else {
-		/* TODO: generic mode needs to be developed for other chips */
-		WARN_ON(1);
-	}
+	/* add additional settings */
+	cx25840_vconfig_add(state, val);
 
 	return 0;
 }
@@ -2541,8 +2639,28 @@ static int cx25840_g_tuner(struct v4l2_subdev *sd, struct v4l2_tuner *vt)
 	u8 mode;
 	int val = 0;
 
-	if (state->radio)
+	if (state->radio) {
+		if (!state->radio_sif_5_5mhz)
+			return 0;
+		/*
+		 * The bridge calls this after the tuner, so that the audio
+		 * decoder has the last word on FM stereo: only the FM stereo
+		 * firmware decodes it.
+		 */
+		if (!state->fm_stereo) {
+			vt->capability &= ~V4L2_TUNER_CAP_STEREO;
+			vt->rxsubchans = V4L2_TUNER_SUB_MONO;
+			vt->audmode = V4L2_TUNER_MODE_MONO;
+			return 0;
+		}
+		vt->capability |= V4L2_TUNER_CAP_STEREO;
+		mode = cx25840_read(client, 0x804);
+		vt->rxsubchans = (mode & 0xf) == 1 ?
+			V4L2_TUNER_SUB_MONO | V4L2_TUNER_SUB_STEREO :
+			V4L2_TUNER_SUB_MONO;
+		vt->audmode = state->radio_audmode;
 		return 0;
+	}
 
 	vt->signal = vpres ? 0xffff : 0x0;
 	if (is_cx2583x(state))
@@ -2574,47 +2692,23 @@ static int cx25840_s_tuner(struct v4l2_subdev *sd, const struct v4l2_tuner *vt)
 {
 	struct cx25840_state *state = to_state(sd);
 	struct i2c_client *client = v4l2_get_subdevdata(sd);
+	int ret;
 
-	if (state->radio || is_cx2583x(state))
+	if (is_cx2583x(state))
 		return 0;
-
-	switch (vt->audmode) {
-	case V4L2_TUNER_MODE_MONO:
-		/*
-		 * mono      -> mono
-		 * stereo    -> mono
-		 * bilingual -> lang1
-		 */
-		cx25840_and_or(client, 0x809, ~0xf, 0x00);
-		break;
-	case V4L2_TUNER_MODE_STEREO:
-	case V4L2_TUNER_MODE_LANG1:
-		/*
-		 * mono      -> mono
-		 * stereo    -> stereo
-		 * bilingual -> lang1
-		 */
-		cx25840_and_or(client, 0x809, ~0xf, 0x04);
-		break;
-	case V4L2_TUNER_MODE_LANG1_LANG2:
-		/*
-		 * mono      -> mono
-		 * stereo    -> stereo
-		 * bilingual -> lang1/lang2
-		 */
-		cx25840_and_or(client, 0x809, ~0xf, 0x07);
-		break;
-	case V4L2_TUNER_MODE_LANG2:
-		/*
-		 * mono      -> mono
-		 * stereo    -> stereo
-		 * bilingual -> lang2
-		 */
-		cx25840_and_or(client, 0x809, ~0xf, 0x01);
-		break;
-	default:
-		return -EINVAL;
+	if (state->radio) {
+		if (!(state->radio_sif_5_5mhz && state->fm_stereo))
+			return 0;
+		/* FM radio is mono or stereo; keep TV's audmode for TV */
+		state->radio_audmode = vt->audmode == V4L2_TUNER_MODE_MONO ?
+			V4L2_TUNER_MODE_MONO : V4L2_TUNER_MODE_STEREO;
+		set_pref_mode(client, state->radio_audmode, true);
+		return 0;
 	}
+
+	ret = set_pref_mode(client, vt->audmode, false);
+	if (ret)
+		return ret;
 	state->audmode = vt->audmode;
 	return 0;
 }
@@ -3801,7 +3895,7 @@ static int cx25840_probe(struct i2c_client *client)
 		return -ENODEV;
 	}
 
-	state = devm_kzalloc(&client->dev, sizeof(*state), GFP_KERNEL);
+	state = devm_kzalloc_obj(&client->dev, *state);
 	if (!state)
 		return -ENOMEM;
 
@@ -3881,6 +3975,7 @@ static int cx25840_probe(struct i2c_client *client)
 	state->aud_input = CX25840_AUDIO8;
 	state->audclk_freq = 48000;
 	state->audmode = V4L2_TUNER_MODE_LANG1;
+	state->radio_audmode = V4L2_TUNER_MODE_STEREO;
 	state->vbi_line_offset = 8;
 	state->id = id;
 	state->rev = device_id;
@@ -3937,6 +4032,9 @@ static int cx25840_probe(struct i2c_client *client)
 		int err = state->hdl.error;
 
 		v4l2_ctrl_handler_free(&state->hdl);
+#if defined(CONFIG_MEDIA_CONTROLLER)
+		media_entity_cleanup(&sd->entity);
+#endif
 		return err;
 	}
 	if (!is_cx2583x(state))
@@ -3947,6 +4045,7 @@ static int cx25840_probe(struct i2c_client *client)
 		struct cx25840_platform_data *pdata = client->dev.platform_data;
 
 		state->pvr150_workaround = pdata->pvr150_workaround;
+		state->radio_sif_5_5mhz = pdata->radio_sif_5_5mhz;
 	}
 
 	cx25840_ir_probe(sd);
@@ -3961,10 +4060,13 @@ static void cx25840_remove(struct i2c_client *client)
 	cx25840_ir_remove(sd);
 	v4l2_device_unregister_subdev(sd);
 	v4l2_ctrl_handler_free(&state->hdl);
+#if defined(CONFIG_MEDIA_CONTROLLER)
+	media_entity_cleanup(&sd->entity);
+#endif
 }
 
 static const struct i2c_device_id cx25840_id[] = {
-	{ "cx25840" },
+	{ .name = "cx25840" },
 	{ }
 };
 MODULE_DEVICE_TABLE(i2c, cx25840_id);

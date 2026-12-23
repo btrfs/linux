@@ -33,7 +33,7 @@ static int nilfs_bmap_convert_error(struct nilfs_bmap *bmap,
 
 	if (err == -EINVAL) {
 		__nilfs_error(inode->i_sb, fname,
-			      "broken bmap (inode number=%lu)", inode->i_ino);
+			      "broken bmap (inode number=%llu)", inode->i_ino);
 		err = -EIO;
 	}
 	return err;
@@ -175,7 +175,7 @@ static int nilfs_bmap_do_delete(struct nilfs_bmap *bmap, __u64 key)
 			return ret;
 	}
 
-	return bmap->b_ops->bop_delete(bmap, key);
+	return bmap->b_ops->bop_delete(bmap, key, false);
 }
 
 /**
@@ -310,23 +310,30 @@ void nilfs_bmap_clear(struct nilfs_bmap *bmap)
 
 /**
  * nilfs_bmap_propagate - propagate dirty state
- * @bmap: bmap
- * @bh: buffer head
+ * @bmap:   bmap
+ * @bh:     buffer head at the point of origin for propagation
+ * @out_bh: location to store the up-to-date buffer head (out)
  *
- * Description: nilfs_bmap_propagate() marks the buffers that directly or
- * indirectly refer to the block specified by @bh dirty.
+ * nilfs_bmap_propagate() marks as dirty any buffers that either directly or
+ * indirectly refer to the block of the buffer head @bh.  The block may be
+ * relocated in the page cache due to an update of its virtual block number.
+ * Regardless of success or failure, the caller's reference to @bh is dropped.
+ * On success, if @out_bh is not %NULL, a pointer to the latest buffer head
+ * (the new one if relocated, or @bh otherwise) is returned via @out_bh with
+ * a reference.
  *
  * Return: 0 on success, or one of the following negative error codes on
  * failure:
  * * %-EIO	- I/O error (including metadata corruption).
  * * %-ENOMEM	- Insufficient memory available.
  */
-int nilfs_bmap_propagate(struct nilfs_bmap *bmap, struct buffer_head *bh)
+int nilfs_bmap_propagate(struct nilfs_bmap *bmap, struct buffer_head *bh,
+			 struct buffer_head **out_bh)
 {
 	int ret;
 
 	down_write(&bmap->b_sem);
-	ret = bmap->b_ops->bop_propagate(bmap, bh);
+	ret = bmap->b_ops->bop_propagate(bmap, bh, out_bh);
 	up_write(&bmap->b_sem);
 
 	return nilfs_bmap_convert_error(bmap, __func__, ret);
@@ -450,17 +457,24 @@ __u64 nilfs_bmap_find_target_seq(const struct nilfs_bmap *bmap, __u64 key)
 		return NILFS_BMAP_INVALID_PTR;
 }
 
-#define NILFS_BMAP_GROUP_DIV	8
+#define NILFS_BMAP_GROUP_DIV	8	/* must be power of 2 */
+
 __u64 nilfs_bmap_find_target_in_group(const struct nilfs_bmap *bmap)
 {
 	struct inode *dat = nilfs_bmap_get_dat(bmap);
 	unsigned long entries_per_group = nilfs_palloc_entries_per_group(dat);
-	unsigned long group = bmap->b_inode->i_ino / entries_per_group;
+	unsigned long group;
+	u32 index;
+
+	BUILD_BUG_ON_NOT_POWER_OF_2(NILFS_BMAP_GROUP_DIV);
+
+	group = div_u64(bmap->b_inode->i_ino, entries_per_group);
+	index = bmap->b_inode->i_ino & (NILFS_BMAP_GROUP_DIV - 1);
 
 	return group * entries_per_group +
-		(bmap->b_inode->i_ino % NILFS_BMAP_GROUP_DIV) *
-		(entries_per_group / NILFS_BMAP_GROUP_DIV);
+	       index * (entries_per_group / NILFS_BMAP_GROUP_DIV);
 }
+
 
 static struct lock_class_key nilfs_bmap_dat_lock_key;
 static struct lock_class_key nilfs_bmap_mdt_lock_key;

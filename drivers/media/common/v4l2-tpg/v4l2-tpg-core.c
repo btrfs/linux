@@ -2346,9 +2346,11 @@ static void tpg_fill_params_extras(const struct tpg_data *tpg,
 			(params->is_60hz ? V4L2_FIELD_TOP : V4L2_FIELD_BOTTOM);
 }
 
-static void tpg_fill_plane_extras(const struct tpg_data *tpg,
-				  const struct tpg_draw_params *params,
-				  unsigned p, unsigned h, u8 *vbuf)
+/* noinline to work around clang KASAN issues */
+static noinline_for_stack void
+tpg_fill_plane_extras(const struct tpg_data *tpg,
+		      const struct tpg_draw_params *params,
+		      unsigned p, unsigned h, u8 *vbuf)
 {
 	unsigned twopixsize = params->twopixsize;
 	unsigned img_width = params->img_width;
@@ -2415,33 +2417,39 @@ static void tpg_fill_plane_extras(const struct tpg_data *tpg,
 	}
 	if (tpg->insert_sav) {
 		unsigned offset = tpg_hdiv(tpg, p, tpg->compose.width / 3);
-		u8 *p = vbuf + offset;
 		unsigned vact = 0, hact = 0;
 
-		p[0] = 0xff;
-		p[1] = 0;
-		p[2] = 0;
-		p[3] = 0x80 | (params->sav_eav_f << 6) |
-			(vact << 5) | (hact << 4) |
-			((hact ^ vact) << 3) |
-			((hact ^ params->sav_eav_f) << 2) |
-			((params->sav_eav_f ^ vact) << 1) |
-			(hact ^ vact ^ params->sav_eav_f);
+		if (offset + 4 <= img_width) {
+			u8 *p = vbuf + offset;
+
+			p[0] = 0xff;
+			p[1] = 0;
+			p[2] = 0;
+			p[3] = 0x80 | (params->sav_eav_f << 6) |
+				(vact << 5) | (hact << 4) |
+				((hact ^ vact) << 3) |
+				((hact ^ params->sav_eav_f) << 2) |
+				((params->sav_eav_f ^ vact) << 1) |
+				(hact ^ vact ^ params->sav_eav_f);
+		}
 	}
 	if (tpg->insert_eav) {
 		unsigned offset = tpg_hdiv(tpg, p, tpg->compose.width * 2 / 3);
-		u8 *p = vbuf + offset;
 		unsigned vact = 0, hact = 1;
 
-		p[0] = 0xff;
-		p[1] = 0;
-		p[2] = 0;
-		p[3] = 0x80 | (params->sav_eav_f << 6) |
-			(vact << 5) | (hact << 4) |
-			((hact ^ vact) << 3) |
-			((hact ^ params->sav_eav_f) << 2) |
-			((params->sav_eav_f ^ vact) << 1) |
-			(hact ^ vact ^ params->sav_eav_f);
+		if (offset + 4 <= img_width) {
+			u8 *p = vbuf + offset;
+
+			p[0] = 0xff;
+			p[1] = 0;
+			p[2] = 0;
+			p[3] = 0x80 | (params->sav_eav_f << 6) |
+				(vact << 5) | (hact << 4) |
+				((hact ^ vact) << 3) |
+				((hact ^ params->sav_eav_f) << 2) |
+				((params->sav_eav_f ^ vact) << 1) |
+				(hact ^ vact ^ params->sav_eav_f);
+		}
 	}
 	if (tpg->insert_hdmi_video_guard_band) {
 		unsigned int i;
@@ -2483,9 +2491,9 @@ static void tpg_fill_plane_extras(const struct tpg_data *tpg,
 	}
 }
 
-static void tpg_fill_plane_pattern(const struct tpg_data *tpg,
-				   const struct tpg_draw_params *params,
-				   unsigned p, unsigned h, u8 *vbuf)
+static noinline_for_stack void
+tpg_fill_plane_pattern(const struct tpg_data *tpg, const struct tpg_draw_params *params,
+		       unsigned p, unsigned h, u8 *vbuf)
 {
 	unsigned twopixsize = params->twopixsize;
 	unsigned img_width = params->img_width;

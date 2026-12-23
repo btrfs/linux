@@ -40,6 +40,7 @@ void x25_clear_queues(struct sock *sk)
 	skb_queue_purge(&x25->interrupt_in_queue);
 	skb_queue_purge(&x25->interrupt_out_queue);
 	skb_queue_purge(&x25->fragment_queue);
+	x25->fraglen = 0;
 }
 
 
@@ -118,6 +119,10 @@ void x25_write_internal(struct sock *sk, int frametype)
 	 *	Default safe frame size.
 	 */
 	int len = X25_MAX_L2_LEN + X25_EXT_MIN_LEN;
+
+	/* The call has already been cleared by a link failure or restart */
+	if (test_bit(X25_KILL_FLAG, &x25->flags))
+		return;
 
 	/*
 	 *	Adjust frame size.

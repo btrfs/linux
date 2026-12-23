@@ -209,9 +209,8 @@ static int hist_buf_dma(struct ispstat *hist)
 		goto error;
 	}
 
-	tx->callback = hist_dma_cb;
-	tx->callback_param = hist;
-	cookie = tx->tx_submit(tx);
+	dmaengine_desc_set_callback(tx, hist_dma_cb, NULL, hist);
+	cookie = dmaengine_submit(tx);
 	if (dma_submit_error(cookie)) {
 		dev_dbg(hist->isp->dev, "hist: DMA submission failed\n");
 		goto error;
@@ -477,7 +476,7 @@ int omap3isp_hist_init(struct isp_device *isp)
 	struct omap3isp_hist_config *hist_cfg;
 	int ret;
 
-	hist_cfg = kzalloc(sizeof(*hist_cfg), GFP_KERNEL);
+	hist_cfg = kzalloc_obj(*hist_cfg);
 	if (hist_cfg == NULL)
 		return -ENOMEM;
 

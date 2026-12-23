@@ -574,6 +574,7 @@ static int imx208_get_pad_format(struct v4l2_subdev *sd,
 }
 
 static int imx208_set_pad_format(struct v4l2_subdev *sd,
+				 const struct v4l2_subdev_client_info *ci,
 				 struct v4l2_subdev_state *sd_state,
 				 struct v4l2_subdev_format *fmt)
 {
@@ -940,7 +941,7 @@ static int imx208_probe(struct i2c_client *client)
 	int ret;
 	bool full_power;
 
-	imx208 = devm_kzalloc(&client->dev, sizeof(*imx208), GFP_KERNEL);
+	imx208 = devm_kzalloc_obj(&client->dev, *imx208);
 	if (!imx208)
 		return -ENOMEM;
 
@@ -1043,8 +1044,8 @@ static void imx208_remove(struct i2c_client *client)
 
 #ifdef CONFIG_ACPI
 static const struct acpi_device_id imx208_acpi_ids[] = {
-	{ "INT3478" },
-	{ /* sentinel */ }
+	{ .id = "INT3478" },
+	{ }
 };
 
 MODULE_DEVICE_TABLE(acpi, imx208_acpi_ids);

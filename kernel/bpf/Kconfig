@@ -17,9 +17,18 @@ config HAVE_CBPF_JIT
 config HAVE_EBPF_JIT
 	bool
 
+# KASAN support for JIT compiler
+config HAVE_EBPF_JIT_KASAN
+	bool
+
 # Used by archs to tell that they want the BPF JIT compiler enabled by
 # default for kernels that were compiled with BPF JIT support.
 config ARCH_WANT_DEFAULT_BPF_JIT
+	bool
+
+# Used by archs to tell that kernels with the bpf() system call have the
+# BPF JIT compiler and no BPF interpreter.
+config ARCH_WANT_BPF_JIT_ALWAYS_ON
 	bool
 
 menu "BPF subsystem"
@@ -27,6 +36,8 @@ menu "BPF subsystem"
 config BPF_SYSCALL
 	bool "Enable bpf() system call"
 	select BPF
+	# KMSAN doesn't see the stores of JITed progs and reports false errors.
+	select BPF_JIT if ARCH_WANT_BPF_JIT_ALWAYS_ON && !KMSAN
 	select IRQ_WORK
 	select NEED_TASKS_RCU
 	select TASKS_TRACE_RCU
@@ -56,7 +67,8 @@ config BPF_JIT
 	  /proc/sys/net/core/bpf_jit_kallsyms (optional)
 
 config BPF_JIT_ALWAYS_ON
-	bool "Permanently enable BPF JIT and remove BPF interpreter"
+	bool "Permanently enable BPF JIT and remove BPF interpreter" if !ARCH_WANT_BPF_JIT_ALWAYS_ON
+	default ARCH_WANT_BPF_JIT_ALWAYS_ON
 	depends on BPF_SYSCALL && HAVE_EBPF_JIT && BPF_JIT
 	help
 	  Enables BPF JIT and removes BPF interpreter to avoid speculative
@@ -65,6 +77,8 @@ config BPF_JIT_ALWAYS_ON
 	  When CONFIG_BPF_JIT_ALWAYS_ON is enabled, /proc/sys/net/core/bpf_jit_enable
 	  is permanently set to 1 and setting any other value than that will
 	  return failure.
+
+	  x86-64 and arm64 always enable this option.
 
 config BPF_JIT_DEFAULT_ON
 	def_bool ARCH_WANT_DEFAULT_BPF_JIT || BPF_JIT_ALWAYS_ON
@@ -87,7 +101,35 @@ config BPF_UNPRIV_DEFAULT_OFF
 
 	  If you are unsure how to answer this question, answer Y.
 
+config BPF_CRYPTO
+	def_bool y
+	depends on BPF_SYSCALL
+	select CRYPTO_LIB_AES_CBC
+	select CRYPTO_LIB_AES_ECB
+	help
+	  Provide the kfuncs needed for BPF programs to encrypt and decrypt
+	  data. The supported algorithms are AES-CBC and AES-ECB.
+
 source "kernel/bpf/preload/Kconfig"
+
+config BPF_FMODRET_SCAN
+	bool "Find the functions which fmod_ret programs can attach to"
+	depends on BPF_SYSCALL && DEBUG_INFO_BTF
+	depends on X86_64 || ARM64
+	depends on DYNAMIC_FTRACE_WITH_DIRECT_CALLS
+	depends on $(success,$(srctree)/tools/bpf/resolve_btfids/llvm-mc.sh $(SRCARCH))
+	help
+	  Let resolve_btfids read the machine code of the kernel and of the
+	  modules, and tag the functions which return errors in BTF. An
+	  fmod_ret program can attach to such a function and return one of
+	  its errors instead of running it, for example to keep user space
+	  away from a bug until the kernel is updated.
+
+	  The build host needs a C++17 compiler and the headers and libraries
+	  of LLVM 17 or later with the target of the kernel, whatever compiles
+	  the kernel. tools/bpf/resolve_btfids/llvm-mc.sh tells what is missing.
+	  It only looks whether they are installed. The build stops if
+	  resolve_btfids cannot be built with them.
 
 config BPF_LSM
 	bool "Enable BPF LSM Instrumentation"
@@ -100,5 +142,18 @@ config BPF_LSM
 	  implementing dynamic MAC and Audit Policies.
 
 	  If you are unsure how to answer this question, answer N.
+
+config BPF_JIT_KASAN
+	bool
+	depends on HAVE_EBPF_JIT_KASAN
+	depends on KASAN_GENERIC
+	depends on KASAN_VMALLOC
+	depends on BPF_JIT
+	default y
+	help
+	  Makes JIT compiler insert generic outline KASAN checks in BPF
+	  programs when they are inserted in the kernel. This feature is
+	  automatically enabled if the needed set of KASAN and BPF
+	  configuration options is enabled.
 
 endmenu # "BPF subsystem"

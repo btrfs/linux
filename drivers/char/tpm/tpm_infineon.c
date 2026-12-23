@@ -268,6 +268,9 @@ recv_begin:
 		/* size of the data received */
 		size = ((buf[2] << 8) | buf[3]);
 
+		if (size < 6 || size > count)
+			return -EIO;
+
 		for (i = 0; i < size; i++) {
 			wait(chip, STAT_RDA);
 			buf[i] = tpm_data_in(RDFIFO);
@@ -278,7 +281,7 @@ recv_begin:
 			return -EIO;
 		}
 
-		for (i = 0; i < size; i++)
+		for (i = 0; i < size - 6; i++)
 			buf[i] = buf[i + 6];
 
 		size = size - 6;
@@ -594,7 +597,6 @@ static void tpm_inf_pnp_remove(struct pnp_dev *dev)
 	}
 }
 
-#ifdef CONFIG_PM_SLEEP
 static int tpm_inf_resume(struct device *dev)
 {
 	/* Re-configure TPM after suspending */
@@ -611,8 +613,8 @@ static int tpm_inf_resume(struct device *dev)
 	tpm_data_out(RESET_LP_IRQC_DISABLE, CMD);
 	return tpm_pm_resume(dev);
 }
-#endif
-static SIMPLE_DEV_PM_OPS(tpm_inf_pm, tpm_pm_suspend, tpm_inf_resume);
+
+static DEFINE_SIMPLE_DEV_PM_OPS(tpm_inf_pm, tpm_pm_suspend, tpm_inf_resume);
 
 static struct pnp_driver tpm_inf_pnp_driver = {
 	.name = "tpm_inf_pnp",
@@ -620,7 +622,7 @@ static struct pnp_driver tpm_inf_pnp_driver = {
 	.probe = tpm_inf_pnp_probe,
 	.remove = tpm_inf_pnp_remove,
 	.driver = {
-		.pm = &tpm_inf_pm,
+		.pm = pm_sleep_ptr(&tpm_inf_pm),
 	}
 };
 

@@ -91,10 +91,8 @@
 	};
 };
 
-&gpu {
-	zap-shader {
-		firmware-name = "qcom/msm8996/scorpio/a530_zap.mbn";
-	};
+&gpu_zap_shader {
+	firmware-name = "qcom/msm8996/scorpio/a530_zap.mbn";
 };
 
 &mdp_smmu {
@@ -110,6 +108,14 @@
 	 * MDSS depends on the MDP SMMU, and probing it alters the bootloader
 	 * configured framebuffer used by simplefb. Disable it for now.
 	 */
+	status = "disabled";
+};
+
+&mdss_dsi0 {
+	status = "disabled";
+};
+
+&mdss_dsi0_phy {
 	status = "disabled";
 };
 

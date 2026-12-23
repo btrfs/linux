@@ -10,6 +10,10 @@
  * - TQMa6ULLx
  */
 
+&adc1 {
+	vref-supply = <&reg_sw2>;
+};
+
 &m24c64_50 {
 	vcc-supply = <&reg_sw2>;
 };
@@ -39,5 +43,6 @@
 			MX6UL_PAD_NAND_CLE__QSPI_A_DATA03     0x70b9
 			MX6UL_PAD_NAND_DQS__QSPI_A_SS0_B      0x70a1
 		>;
+		bootph-pre-ram;
 	};
 };

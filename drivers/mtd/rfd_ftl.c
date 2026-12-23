@@ -185,8 +185,7 @@ static int scan_header(struct partition *part)
 	if (!part->header_cache)
 		goto err;
 
-	part->blocks = kcalloc(part->total_blocks, sizeof(struct block),
-			GFP_KERNEL);
+	part->blocks = kzalloc_objs(struct block, part->total_blocks);
 	if (!part->blocks)
 		goto err;
 
@@ -270,7 +269,7 @@ static int erase_block(struct partition *part, int block)
 	struct erase_info *erase;
 	int rc;
 
-	erase = kmalloc(sizeof(struct erase_info), GFP_KERNEL);
+	erase = kmalloc_obj(struct erase_info);
 	if (!erase)
 		return -ENOMEM;
 
@@ -752,7 +751,7 @@ static void rfd_ftl_add_mtd(struct mtd_blktrans_ops *tr, struct mtd_info *mtd)
 	    mtd->size > UINT_MAX)
 		return;
 
-	part = kzalloc(sizeof(struct partition), GFP_KERNEL);
+	part = kzalloc_obj(struct partition);
 	if (!part)
 		return;
 
@@ -793,6 +792,9 @@ out:
 static void rfd_ftl_remove_dev(struct mtd_blktrans_dev *dev)
 {
 	struct partition *part = container_of(dev, struct partition, mbd);
+	u_long *sector_map = part->sector_map;
+	u16 *header_cache = part->header_cache;
+	struct block *blocks = part->blocks;
 	int i;
 
 	for (i=0; i<part->total_blocks; i++) {
@@ -800,10 +802,10 @@ static void rfd_ftl_remove_dev(struct mtd_blktrans_dev *dev)
 			part->mbd.mtd->name, i, part->blocks[i].erases);
 	}
 
-	vfree(part->sector_map);
-	kfree(part->header_cache);
-	kfree(part->blocks);
 	del_mtd_blktrans_dev(&part->mbd);
+	vfree(sector_map);
+	kfree(header_cache);
+	kfree(blocks);
 }
 
 static struct mtd_blktrans_ops rfd_ftl_tr = {

@@ -9,7 +9,6 @@
 #include <linux/debugfs.h>
 #include <linux/delay.h>
 #include <linux/kernel.h>
-#include <linux/mod_devicetable.h>
 #include <linux/module.h>
 #include <linux/of_reserved_mem.h>
 #include <linux/platform_device.h>
@@ -561,28 +560,29 @@ static void tegra210_emc_train(struct timer_list *timer)
 	struct tegra210_emc *emc = timer_container_of(emc, timer, training);
 	unsigned long flags;
 
-	if (!emc->last)
-		return;
-
 	spin_lock_irqsave(&emc->lock, flags);
 
-	if (emc->sequence->periodic_compensation)
-		emc->sequence->periodic_compensation(emc);
+	if (emc->training_enabled && emc->last) {
+		if (emc->sequence->periodic_compensation)
+			emc->sequence->periodic_compensation(emc);
+
+		mod_timer(&emc->training,
+			  jiffies + msecs_to_jiffies(emc->training_interval));
+	}
 
 	spin_unlock_irqrestore(&emc->lock, flags);
-
-	mod_timer(&emc->training,
-		  jiffies + msecs_to_jiffies(emc->training_interval));
 }
 
 static void tegra210_emc_training_start(struct tegra210_emc *emc)
 {
+	emc->training_enabled = true;
 	mod_timer(&emc->training,
 		  jiffies + msecs_to_jiffies(emc->training_interval));
 }
 
 static void tegra210_emc_training_stop(struct tegra210_emc *emc)
 {
+	emc->training_enabled = false;
 	timer_delete(&emc->training);
 }
 
@@ -1817,7 +1817,7 @@ static int tegra210_emc_probe(struct platform_device *pdev)
 	unsigned int i;
 	int err;
 
-	emc = devm_kzalloc(&pdev->dev, sizeof(*emc), GFP_KERNEL);
+	emc = devm_kzalloc_obj(&pdev->dev, *emc);
 	if (!emc)
 		return -ENOMEM;
 
@@ -1920,9 +1920,9 @@ static int tegra210_emc_probe(struct platform_device *pdev)
 	emc->provider.dev = &pdev->dev;
 	emc->provider.set_rate = tegra210_emc_set_rate;
 
-	emc->provider.configs = devm_kcalloc(&pdev->dev, emc->num_timings,
-					     sizeof(*emc->provider.configs),
-					     GFP_KERNEL);
+	emc->provider.configs = devm_kzalloc_objs(&pdev->dev,
+						  *emc->provider.configs,
+						  emc->num_timings);
 	if (!emc->provider.configs) {
 		err = -ENOMEM;
 		goto release;
@@ -1947,12 +1947,6 @@ static int tegra210_emc_probe(struct platform_device *pdev)
 			config->same_freq = true;
 	}
 
-	err = tegra210_clk_emc_attach(emc->clk, &emc->provider);
-	if (err < 0) {
-		dev_err(&pdev->dev, "failed to attach to EMC clock: %d\n", err);
-		goto release;
-	}
-
 	emc->clkchange_delay = 100;
 	emc->training_interval = 100;
 	dev_set_drvdata(emc->dev, emc);
@@ -1964,10 +1958,16 @@ static int tegra210_emc_probe(struct platform_device *pdev)
 
 	timer_setup(&emc->training, tegra210_emc_train, 0);
 
+	err = tegra210_clk_emc_attach(emc->clk, &emc->provider);
+	if (err < 0) {
+		dev_err(&pdev->dev, "failed to attach to EMC clock: %d\n", err);
+		goto release;
+	}
+
 	tegra210_emc_debugfs_init(emc);
 
-	cd = devm_thermal_of_cooling_device_register(emc->dev, np, "emc", emc,
-						     &tegra210_emc_cd_ops);
+	cd = devm_thermal_of_child_cooling_device_register(emc->dev, np, "emc", emc,
+							   &tegra210_emc_cd_ops);
 	if (IS_ERR(cd)) {
 		err = PTR_ERR(cd);
 		dev_err(emc->dev, "failed to register cooling device: %d\n",
@@ -1979,6 +1979,8 @@ static int tegra210_emc_probe(struct platform_device *pdev)
 
 detach:
 	debugfs_remove_recursive(emc->debugfs.root);
+	timer_shutdown_sync(&emc->training);
+	timer_shutdown_sync(&emc->refresh_timer);
 	tegra210_clk_emc_detach(emc->clk);
 release:
 	of_reserved_mem_device_release(emc->dev);
@@ -1991,6 +1993,8 @@ static void tegra210_emc_remove(struct platform_device *pdev)
 	struct tegra210_emc *emc = platform_get_drvdata(pdev);
 
 	debugfs_remove_recursive(emc->debugfs.root);
+	timer_shutdown_sync(&emc->training);
+	timer_shutdown_sync(&emc->refresh_timer);
 	tegra210_clk_emc_detach(emc->clk);
 	of_reserved_mem_device_release(emc->dev);
 }
@@ -1998,6 +2002,7 @@ static void tegra210_emc_remove(struct platform_device *pdev)
 static int __maybe_unused tegra210_emc_suspend(struct device *dev)
 {
 	struct tegra210_emc *emc = dev_get_drvdata(dev);
+	unsigned long flags;
 	int err;
 
 	err = clk_rate_exclusive_get(emc->clk);
@@ -2006,9 +2011,19 @@ static int __maybe_unused tegra210_emc_suspend(struct device *dev)
 		return err;
 	}
 
+	emc->resume_refresh_poll = atomic_read(&emc->refresh_poll) > 0;
+	if (emc->resume_refresh_poll)
+		tegra210_emc_poll_refresh_stop(emc);
+
 	emc->resume_rate = clk_get_rate(emc->clk);
 
 	clk_set_rate(emc->clk, 204000000);
+
+	spin_lock_irqsave(&emc->lock, flags);
+	tegra210_emc_training_stop(emc);
+	spin_unlock_irqrestore(&emc->lock, flags);
+	timer_delete_sync(&emc->training);
+
 	tegra210_clk_emc_detach(emc->clk);
 
 	dev_dbg(dev, "suspending at %lu Hz\n", clk_get_rate(emc->clk));
@@ -2019,6 +2034,7 @@ static int __maybe_unused tegra210_emc_suspend(struct device *dev)
 static int __maybe_unused tegra210_emc_resume(struct device *dev)
 {
 	struct tegra210_emc *emc = dev_get_drvdata(dev);
+	unsigned long flags;
 	int err;
 
 	err = tegra210_clk_emc_attach(emc->clk, &emc->provider);
@@ -2029,6 +2045,14 @@ static int __maybe_unused tegra210_emc_resume(struct device *dev)
 
 	clk_set_rate(emc->clk, emc->resume_rate);
 	clk_rate_exclusive_put(emc->clk);
+
+	spin_lock_irqsave(&emc->lock, flags);
+	if (emc->last && emc->last->periodic_training && !emc->training_enabled)
+		tegra210_emc_training_start(emc);
+	spin_unlock_irqrestore(&emc->lock, flags);
+
+	if (emc->resume_refresh_poll)
+		tegra210_emc_poll_refresh_start(emc);
 
 	dev_dbg(dev, "resuming at %lu Hz\n", clk_get_rate(emc->clk));
 

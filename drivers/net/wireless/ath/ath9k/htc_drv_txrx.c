@@ -65,15 +65,22 @@ void ath9k_htc_check_stop_queues(struct ath9k_htc_priv *priv)
 	spin_unlock_bh(&priv->tx.tx_lock);
 }
 
-void ath9k_htc_check_wake_queues(struct ath9k_htc_priv *priv)
+void __ath9k_htc_check_wake_queues(struct ath9k_htc_priv *priv, bool decrement)
 {
 	spin_lock_bh(&priv->tx.tx_lock);
+	if (decrement)
+		priv->tx.queued_cnt--;
 	if ((priv->tx.queued_cnt < ATH9K_HTC_TX_THRESHOLD) &&
 	    (priv->tx.flags & ATH9K_HTC_OP_TX_QUEUES_STOP)) {
 		priv->tx.flags &= ~ATH9K_HTC_OP_TX_QUEUES_STOP;
 		ieee80211_wake_queues(priv->hw);
 	}
 	spin_unlock_bh(&priv->tx.tx_lock);
+}
+
+void ath9k_htc_check_wake_queues(struct ath9k_htc_priv *priv)
+{
+	__ath9k_htc_check_wake_queues(priv, false);
 }
 
 int ath9k_htc_tx_get_slot(struct ath9k_htc_priv *priv)
@@ -664,8 +671,8 @@ void ath9k_htc_txstatus(struct ath9k_htc_priv *priv, void *wmi_event)
 			 * Store this event, so that the TX cleanup
 			 * routine can check later for the needed packet.
 			 */
-			tx_pend = kzalloc(sizeof(struct ath9k_htc_tx_event),
-					  GFP_ATOMIC);
+			tx_pend = kzalloc_obj(struct ath9k_htc_tx_event,
+					      GFP_ATOMIC);
 			if (!tx_pend)
 				continue;
 
@@ -868,14 +875,14 @@ int ath9k_htc_cabq_setup(struct ath9k_htc_priv *priv)
  */
 u32 ath9k_htc_calcrxfilter(struct ath9k_htc_priv *priv)
 {
-#define	RX_FILTER_PRESERVE (ATH9K_RX_FILTER_PHYERR | ATH9K_RX_FILTER_PHYRADAR)
-
 	struct ath_hw *ah = priv->ah;
 	u32 rfilt;
 
-	rfilt = (ath9k_hw_getrxfilter(ah) & RX_FILTER_PRESERVE)
-		| ATH9K_RX_FILTER_UCAST | ATH9K_RX_FILTER_BCAST
-		| ATH9K_RX_FILTER_MCAST;
+	rfilt = ATH9K_RX_FILTER_UCAST | ATH9K_RX_FILTER_BCAST |
+		ATH9K_RX_FILTER_MCAST;
+
+	if (priv->spec_priv.spectral_mode != SPECTRAL_DISABLED)
+		rfilt |= ATH9K_RX_FILTER_PHYRADAR | ATH9K_RX_FILTER_PHYERR;
 
 	if (priv->rxfilter & FIF_PROBE_REQ)
 		rfilt |= ATH9K_RX_FILTER_PROBEREQ;
@@ -906,8 +913,6 @@ u32 ath9k_htc_calcrxfilter(struct ath9k_htc_priv *priv)
 		rfilt |= ATH9K_RX_FILTER_MCAST_BCAST_ALL;
 
 	return rfilt;
-
-#undef RX_FILTER_PRESERVE
 }
 
 /*
@@ -967,6 +972,25 @@ static void rx_status_htc_to_ath(struct ath_rx_status *rx_stats,
 	rx_stats->rs_moreaggr	= rxstatus->rs_moreaggr;
 	rx_stats->rs_num_delims	= rxstatus->rs_num_delims;
 	convert_htc_flag(rx_stats, rxstatus);
+}
+
+static bool ath9k_htc_is_spectral_sample_len(struct ath9k_htc_priv *priv,
+					     u16 len)
+{
+	enum nl80211_channel_type chan_type;
+	u16 fft_len;
+
+	if (priv->spec_priv.spectral_mode == SPECTRAL_DISABLED)
+		return false;
+
+	chan_type = cfg80211_get_chandef_type(&priv->hw->conf.chandef);
+	if (chan_type == NL80211_CHAN_HT40MINUS ||
+	    chan_type == NL80211_CHAN_HT40PLUS)
+		fft_len = SPECTRAL_HT20_40_TOTAL_DATA_LEN;
+	else
+		fft_len = SPECTRAL_HT20_TOTAL_DATA_LEN;
+
+	return len >= fft_len - 1 && len <= fft_len + 2;
 }
 
 static bool ath9k_rx_prepare(struct ath9k_htc_priv *priv,
@@ -1050,6 +1074,16 @@ static bool ath9k_rx_prepare(struct ath9k_htc_priv *priv,
 			/* TODO: Code to collect spectral scan statistics */
 		}
 		goto rx_next;
+	}
+
+	if (unlikely(rx_stats.rs_status & ATH9K_RXERR_CRC) &&
+	    ath9k_htc_is_spectral_sample_len(priv, rs_datalen)) {
+		struct ath_rx_status sample_rs = rx_stats;
+
+		sample_rs.rs_phyerr = ATH9K_PHYERR_RADAR;
+		if (ath_cmn_process_fft(&priv->spec_priv, hdr, &sample_rs,
+					rx_status->mactime))
+			goto rx_next;
 	}
 
 	if (!ath9k_cmn_rx_accept(common, hdr, rx_status, &rx_stats,
@@ -1141,8 +1175,8 @@ void ath9k_htc_rxep(void *drv_priv, struct sk_buff *skb,
 	struct ath9k_htc_rxbuf *rxbuf = NULL, *tmp_buf = NULL;
 	unsigned long flags;
 
-	/* Check if ath9k_rx_init() completed. */
-	if (!data_race(priv->rx.initialized))
+	/* Check if ath9k_init_device() completed. */
+	if (!smp_load_acquire(&priv->initialized))
 		goto err;
 
 	spin_lock_irqsave(&priv->rx.rxbuflock, flags);
@@ -1193,16 +1227,12 @@ int ath9k_rx_init(struct ath9k_htc_priv *priv)
 
 	for (i = 0; i < ATH9K_HTC_RXBUF; i++) {
 		struct ath9k_htc_rxbuf *rxbuf =
-			kzalloc(sizeof(struct ath9k_htc_rxbuf), GFP_KERNEL);
+			kzalloc_obj(struct ath9k_htc_rxbuf);
 		if (rxbuf == NULL)
 			goto err;
 
 		list_add_tail(&rxbuf->list, &priv->rx.rxbuf);
 	}
-
-	/* Allow ath9k_htc_rxep() to operate. */
-	smp_wmb();
-	priv->rx.initialized = true;
 
 	return 0;
 

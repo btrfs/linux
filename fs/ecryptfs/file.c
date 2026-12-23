@@ -170,8 +170,10 @@ static int read_or_initialize_metadata(struct dentry *dentry)
 		goto out;
 	}
 
+	/* The header can only be written through a writable lower file. */
 	if (!(mount_crypt_stat->flags & ECRYPTFS_XATTR_METADATA_ENABLED) &&
-	    !i_size_read(ecryptfs_inode_to_lower(inode))) {
+	    !i_size_read(ecryptfs_inode_to_lower(inode)) &&
+	    (ecryptfs_inode_to_private(inode)->lower_file->f_mode & FMODE_WRITE)) {
 		rc = ecryptfs_initialize_file(dentry, inode);
 		if (!rc)
 			goto out;
@@ -253,7 +255,7 @@ static int ecryptfs_open(struct inode *inode, struct file *file)
 	if (rc)
 		goto out_put;
 	ecryptfs_printk(KERN_DEBUG, "inode w/ addr = [0x%p], i_ino = "
-			"[0x%.16lx] size: [0x%.16llx]\n", inode, inode->i_ino,
+			"[0x%.16llx] size: [0x%.16llx]\n", inode, inode->i_ino,
 			(unsigned long long)i_size_read(inode));
 	goto out;
 out_put:

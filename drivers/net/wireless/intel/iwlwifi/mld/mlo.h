@@ -1,6 +1,6 @@
 /* SPDX-License-Identifier: GPL-2.0 OR BSD-3-Clause */
 /*
- * Copyright (C) 2024-2025 Intel Corporation
+ * Copyright (C) 2024-2026 Intel Corporation
  */
 #ifndef __iwl_mld_mlo_h__
 #define __iwl_mld_mlo_h__
@@ -126,6 +126,9 @@ int iwl_mld_emlsr_check_non_bss_block(struct iwl_mld *mld,
 
 void iwl_mld_handle_emlsr_mode_notif(struct iwl_mld *mld,
 				     struct iwl_rx_packet *pkt);
+void iwl_mld_emlsr_trans_failed(struct iwl_mld *mld,
+				struct ieee80211_bss_conf *bss_conf,
+				bool activation);
 void iwl_mld_handle_emlsr_trans_fail_notif(struct iwl_mld *mld,
 					   struct iwl_rx_packet *pkt);
 
@@ -149,6 +152,11 @@ void iwl_mld_emlsr_check_chan_load(struct ieee80211_hw *hw,
  * Use this if one of the parameters that can prevent EMLSR has changed.
  */
 void iwl_mld_retry_emlsr(struct iwl_mld *mld, struct ieee80211_vif *vif);
+
+int iwl_mld_emlsr_check_nan_block(struct iwl_mld *mld, struct ieee80211_vif *vif);
+
+int iwl_mld_update_emlsr_block(struct iwl_mld *mld, bool block,
+			       enum iwl_mld_emlsr_blocked reason);
 
 struct iwl_mld_link_sel_data {
 	u8 link_id;

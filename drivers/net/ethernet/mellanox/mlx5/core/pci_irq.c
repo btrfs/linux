@@ -4,6 +4,7 @@
 #include <linux/pci.h>
 #include <linux/interrupt.h>
 #include <linux/notifier.h>
+#include <linux/rcupdate.h>
 #include <linux/mlx5/driver.h>
 #include <linux/mlx5/vport.h>
 #include "mlx5_core.h"
@@ -28,7 +29,9 @@
 #define MLX5_EQ_SHARE_IRQ_MIN_CTRL (4)
 
 struct mlx5_irq {
-	struct atomic_notifier_head nh;
+	/* Walked only by irq_int_handler(), see mlx5_irq_detach_nb() */
+	struct raw_notifier_head nh;
+	spinlock_t nh_lock; /* serializes nh updates */
 	cpumask_var_t mask;
 	char name[MLX5_MAX_IRQ_FORMATTED_NAME];
 	struct mlx5_irq_pool *pool;
@@ -87,9 +90,8 @@ int mlx5_set_msix_vec_count(struct mlx5_core_dev *dev, int function_id,
 			    int msix_vec_count)
 {
 	int query_sz = MLX5_ST_SZ_BYTES(query_hca_cap_out);
-	int set_sz = MLX5_ST_SZ_BYTES(set_hca_cap_in);
-	void *hca_cap = NULL, *query_cap = NULL, *cap;
 	int num_vf_msix, min_msix, max_msix;
+	void *query_cap, *hca_caps;
 	bool ec_vf_function;
 	int vport;
 	int ret;
@@ -111,11 +113,8 @@ int mlx5_set_msix_vec_count(struct mlx5_core_dev *dev, int function_id,
 		return -EOVERFLOW;
 
 	query_cap = kvzalloc(query_sz, GFP_KERNEL);
-	hca_cap = kvzalloc(set_sz, GFP_KERNEL);
-	if (!hca_cap || !query_cap) {
-		ret = -ENOMEM;
-		goto out;
-	}
+	if (!query_cap)
+		return -ENOMEM;
 
 	ec_vf_function = mlx5_core_ec_sriov_enabled(dev);
 	vport = mlx5_core_func_to_vport(dev, function_id, ec_vf_function);
@@ -123,21 +122,12 @@ int mlx5_set_msix_vec_count(struct mlx5_core_dev *dev, int function_id,
 	if (ret)
 		goto out;
 
-	cap = MLX5_ADDR_OF(set_hca_cap_in, hca_cap, capability);
-	memcpy(cap, MLX5_ADDR_OF(query_hca_cap_out, query_cap, capability),
-	       MLX5_UN_SZ_BYTES(hca_cap_union));
-	MLX5_SET(cmd_hca_cap, cap, dynamic_msix_table_size, msix_vec_count);
+	hca_caps = MLX5_ADDR_OF(query_hca_cap_out, query_cap, capability);
+	MLX5_SET(cmd_hca_cap, hca_caps, dynamic_msix_table_size,
+		 msix_vec_count);
 
-	MLX5_SET(set_hca_cap_in, hca_cap, opcode, MLX5_CMD_OP_SET_HCA_CAP);
-	MLX5_SET(set_hca_cap_in, hca_cap, other_function, 1);
-	MLX5_SET(set_hca_cap_in, hca_cap, ec_vf_function, ec_vf_function);
-	MLX5_SET(set_hca_cap_in, hca_cap, function_id, function_id);
-
-	MLX5_SET(set_hca_cap_in, hca_cap, op_mod,
-		 MLX5_SET_HCA_CAP_OP_MOD_GENERAL_DEVICE << 1);
-	ret = mlx5_cmd_exec_in(dev, set_hca_cap, hca_cap);
+	ret = mlx5_vport_set_other_func_general_cap(dev, hca_caps, vport);
 out:
-	kvfree(hca_cap);
 	kvfree(query_cap);
 	return ret;
 }
@@ -226,7 +216,9 @@ static int irq_get(struct mlx5_irq *irq)
 
 static irqreturn_t irq_int_handler(int irq, void *nh)
 {
-	atomic_notifier_call_chain(nh, 0, NULL);
+	rcu_read_lock();
+	raw_notifier_call_chain(nh, 0, NULL);
+	rcu_read_unlock();
 	return IRQ_HANDLED;
 }
 
@@ -261,7 +253,7 @@ struct mlx5_irq *mlx5_irq_alloc(struct mlx5_irq_pool *pool, int i,
 	struct mlx5_irq *irq;
 	int err;
 
-	irq = kzalloc(sizeof(*irq), GFP_KERNEL);
+	irq = kzalloc_obj(*irq);
 	if (!irq || !zalloc_cpumask_var(&irq->mask, GFP_KERNEL)) {
 		kfree(irq);
 		return ERR_PTR(-ENOMEM);
@@ -294,7 +286,8 @@ struct mlx5_irq *mlx5_irq_alloc(struct mlx5_irq_pool *pool, int i,
 		irq_set_name(pool, name, i);
 	else
 		irq_sf_set_name(pool, name, i);
-	ATOMIC_INIT_NOTIFIER_HEAD(&irq->nh);
+	RAW_INIT_NOTIFIER_HEAD(&irq->nh);
+	spin_lock_init(&irq->nh_lock);
 	snprintf(irq->name, MLX5_MAX_IRQ_FORMATTED_NAME,
 		 MLX5_IRQ_NAME_FORMAT_STR, name, pci_name(dev->pdev));
 	err = request_irq(irq->map.virq, irq_int_handler, 0, irq->name,
@@ -338,6 +331,7 @@ err_alloc_irq:
 
 int mlx5_irq_attach_nb(struct mlx5_irq *irq, struct notifier_block *nb)
 {
+	unsigned long flags;
 	int ret;
 
 	ret = irq_get(irq);
@@ -346,7 +340,9 @@ int mlx5_irq_attach_nb(struct mlx5_irq *irq, struct notifier_block *nb)
 		 * on non-existing IRQ.
 		 */
 		return -ENOENT;
-	ret = atomic_notifier_chain_register(&irq->nh, nb);
+	spin_lock_irqsave(&irq->nh_lock, flags);
+	ret = raw_notifier_chain_register(&irq->nh, nb);
+	spin_unlock_irqrestore(&irq->nh_lock, flags);
 	if (ret)
 		mlx5_irq_put(irq);
 	return ret;
@@ -354,9 +350,16 @@ int mlx5_irq_attach_nb(struct mlx5_irq *irq, struct notifier_block *nb)
 
 int mlx5_irq_detach_nb(struct mlx5_irq *irq, struct notifier_block *nb)
 {
-	int err = 0;
+	unsigned long flags;
+	int err;
 
-	err = atomic_notifier_chain_unregister(&irq->nh, nb);
+	spin_lock_irqsave(&irq->nh_lock, flags);
+	err = raw_notifier_chain_unregister(&irq->nh, nb);
+	spin_unlock_irqrestore(&irq->nh_lock, flags);
+	/* The chain is walked only by irq_int_handler(), so waiting for
+	 * in flight handlers is enough to stop using nb.
+	 */
+	synchronize_irq(irq->map.virq);
 	mlx5_irq_put(irq);
 	return err;
 }
@@ -471,7 +474,7 @@ struct mlx5_irq *mlx5_ctrl_irq_request(struct mlx5_core_dev *dev)
 	struct irq_affinity_desc *af_desc;
 	struct mlx5_irq *irq;
 
-	af_desc = kvzalloc(sizeof(*af_desc), GFP_KERNEL);
+	af_desc = kvzalloc_obj(*af_desc);
 	if (!af_desc)
 		return ERR_PTR(-ENOMEM);
 
@@ -556,7 +559,7 @@ struct mlx5_irq *mlx5_irq_request_vector(struct mlx5_core_dev *dev, u16 cpu,
 	struct irq_affinity_desc *af_desc;
 	struct mlx5_irq *irq;
 
-	af_desc = kvzalloc(sizeof(*af_desc), GFP_KERNEL);
+	af_desc = kvzalloc_obj(*af_desc);
 	if (!af_desc)
 		return ERR_PTR(-ENOMEM);
 
@@ -578,7 +581,7 @@ static struct mlx5_irq_pool *
 irq_pool_alloc(struct mlx5_core_dev *dev, int start, int size, char *name,
 	       u32 min_threshold, u32 max_threshold)
 {
-	struct mlx5_irq_pool *pool = kvzalloc(sizeof(*pool), GFP_KERNEL);
+	struct mlx5_irq_pool *pool = kvzalloc_obj(*pool);
 
 	if (!pool)
 		return ERR_PTR(-ENOMEM);
@@ -666,7 +669,7 @@ static int irq_pools_init(struct mlx5_core_dev *dev, int sf_vec, int pcif_vec,
 		goto err_sf_ctrl;
 	}
 
-	table->sf_comp_pool->irqs_per_cpu = kcalloc(nr_cpu_ids, sizeof(u16), GFP_KERNEL);
+	table->sf_comp_pool->irqs_per_cpu = kzalloc_objs(u16, nr_cpu_ids);
 	if (!table->sf_comp_pool->irqs_per_cpu) {
 		err = -ENOMEM;
 		goto err_irqs_per_cpu;

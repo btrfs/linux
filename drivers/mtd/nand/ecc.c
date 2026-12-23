@@ -159,6 +159,13 @@ int nand_ecc_finish_io_req(struct nand_device *nand,
 }
 EXPORT_SYMBOL(nand_ecc_finish_io_req);
 
+bool nand_ecc_is_pipelined(const struct nand_device *nand)
+{
+	return nand->ecc.engine &&
+	       nand->ecc.engine->integration == NAND_ECC_ENGINE_INTEGRATION_PIPELINED;
+}
+EXPORT_SYMBOL(nand_ecc_is_pipelined);
+
 /* Define default OOB placement schemes for large and small page devices */
 static int nand_ooblayout_ecc_sp(struct mtd_info *mtd, int section,
 				 struct mtd_oob_region *oobregion)
@@ -675,12 +682,12 @@ struct nand_ecc_engine *nand_ecc_get_on_host_hw_engine(struct nand_device *nand)
 	np = of_parse_phandle(dev->of_node, "nand-ecc-engine", 0);
 	if (np) {
 		pdev = of_find_device_by_node(np);
+		of_node_put(np);
 		if (!pdev)
 			return ERR_PTR(-EPROBE_DEFER);
 
 		engine = nand_ecc_match_on_host_hw_engine(&pdev->dev);
 		platform_device_put(pdev);
-		of_node_put(np);
 
 		if (!engine)
 			return ERR_PTR(-EPROBE_DEFER);

@@ -1,11 +1,11 @@
 // SPDX-License-Identifier: GPL-2.0 OR BSD-3-Clause
 /*
- * Copyright (C) 2024-2025 Intel Corporation
+ * Copyright (C) 2024-2026 Intel Corporation
  */
 
 #include "mld.h"
 #include "debugfs.h"
-#include "iwl-io.h"
+#include "iwl-trans.h"
 #include "hcmd.h"
 #include "iface.h"
 #include "sta.h"
@@ -24,9 +24,7 @@
 #include "fw/api/rfi.h"
 #include "fw/dhc-utils.h"
 #include <linux/dmi.h>
-
-#define MLD_DEBUGFS_READ_FILE_OPS(name, bufsz)				\
-	_MLD_DEBUGFS_READ_FILE_OPS(name, bufsz, struct iwl_mld)
+#include <linux/hex.h>
 
 #define MLD_DEBUGFS_ADD_FILE_ALIAS(alias, name, parent, mode)		\
 	debugfs_create_file(alias, mode, parent, mld,			\
@@ -68,7 +66,7 @@ static ssize_t iwl_dbgfs_fw_nmi_write(struct iwl_mld *mld, char *buf,
 	if (count == 6 && !strcmp(buf, "nolog\n"))
 		mld->fw_status.do_not_dump_once = true;
 
-	iwl_force_nmi(mld->trans);
+	iwl_trans_force_nmi(mld->trans);
 
 	return count;
 }
@@ -244,7 +242,7 @@ static size_t iwl_mld_dump_tas_resp(struct iwl_dhc_tas_status_resp *resp,
 	}
 
 	pos += scnprintf(buf + pos, count - pos, "TAS Report\n");
-	switch (resp->tas_config_info.table_source) {
+	switch (resp->tas_config_info.hdr.table_source) {
 	case BIOS_SOURCE_NONE:
 		pos += scnprintf(buf + pos, count - pos,
 				 "BIOS SOURCE NONE ");
@@ -260,13 +258,13 @@ static size_t iwl_mld_dump_tas_resp(struct iwl_dhc_tas_status_resp *resp,
 	default:
 		pos += scnprintf(buf + pos, count - pos,
 				 "BIOS SOURCE UNKNOWN (%d) ",
-				 resp->tas_config_info.table_source);
+				 resp->tas_config_info.hdr.table_source);
 		break;
 	}
 
 	pos += scnprintf(buf + pos, count - pos,
 			 "revision is: %d data is: 0x%08x\n",
-			 resp->tas_config_info.table_revision,
+			 resp->tas_config_info.hdr.table_revision,
 			 resp->tas_config_info.value);
 	pos += scnprintf(buf + pos, count - pos, "Current MCC: 0x%x\n",
 			 le16_to_cpu(resp->curr_mcc));
@@ -445,7 +443,7 @@ WIPHY_DEBUGFS_WRITE_FILE_OPS_MLD(send_echo_cmd, 8);
 WIPHY_DEBUGFS_READ_FILE_OPS_MLD(tas_get_status, 2048);
 
 static ssize_t iwl_dbgfs_wifi_6e_enable_read(struct iwl_mld *mld,
-					     size_t count, u8 *buf)
+					     char *buf, size_t count)
 {
 	int err;
 	u32 value;
@@ -457,7 +455,7 @@ static ssize_t iwl_dbgfs_wifi_6e_enable_read(struct iwl_mld *mld,
 	return scnprintf(buf, count, "0x%08x\n", value);
 }
 
-MLD_DEBUGFS_READ_FILE_OPS(wifi_6e_enable, 64);
+WIPHY_DEBUGFS_READ_FILE_OPS_MLD(wifi_6e_enable, 64);
 
 static ssize_t iwl_dbgfs_inject_packet_write(struct iwl_mld *mld,
 					     char *buf, size_t count)
@@ -465,7 +463,9 @@ static ssize_t iwl_dbgfs_inject_packet_write(struct iwl_mld *mld,
 	struct iwl_op_mode *opmode = container_of((void *)mld,
 						  struct iwl_op_mode,
 						  op_mode_specific);
-	struct iwl_rx_cmd_buffer rxb = {};
+	struct iwl_rx_cmd_buffer rxb = {
+		.truesize = PAGE_SIZE,
+	};
 	struct iwl_rx_packet *pkt;
 	int n_bytes = count / 2;
 	int ret = -EINVAL;
@@ -473,12 +473,12 @@ static ssize_t iwl_dbgfs_inject_packet_write(struct iwl_mld *mld,
 	if (iwl_mld_dbgfs_fw_cmd_disabled(mld))
 		return -EIO;
 
-	rxb._page = alloc_pages(GFP_KERNEL, 0);
-	if (!rxb._page)
+	rxb._frags[0].page = alloc_pages(GFP_KERNEL, 0);
+	if (!rxb._frags[0].page)
 		return -ENOMEM;
 	pkt = rxb_addr(&rxb);
 
-	ret = hex2bin(page_address(rxb._page), buf, n_bytes);
+	ret = hex2bin(page_address(rxb._frags[0].page), buf, n_bytes);
 	if (ret)
 		goto out;
 
@@ -570,7 +570,7 @@ iwl_mld_add_debugfs_files(struct iwl_mld *mld, struct dentry *debugfs_dir)
 	WIPHY_DEBUGFS_WRITE_FILE_OPS(vif_##name, bufsz, vif)
 
 #define VIF_DEBUGFS_READ_WRITE_FILE_OPS(name, bufsz)			    \
-	IEEE80211_WIPHY_DEBUGFS_READ_WRITE_FILE_OPS(vif_##name, bufsz, vif) \
+	WIPHY_DEBUGFS_READ_WRITE_FILE_OPS(vif_##name, bufsz, vif) \
 
 #define VIF_DEBUGFS_ADD_FILE_ALIAS(alias, name, parent, mode)	\
 	debugfs_create_file(alias, mode, parent, vif,		\
@@ -978,14 +978,84 @@ void iwl_mld_add_vif_debugfs(struct ieee80211_hw *hw,
 	VIF_DEBUGFS_ADD_FILE(twt_operation, mld_vif_dbgfs, 0200);
 	VIF_DEBUGFS_ADD_FILE(int_mlo_scan, mld_vif_dbgfs, 0200);
 }
-#define LINK_DEBUGFS_WRITE_FILE_OPS(name, bufsz)			\
+
+#define LINK_DEBUGFS_WIPHY_WRITE_FILE_OPS(name, bufsz)			\
 	WIPHY_DEBUGFS_WRITE_FILE_OPS(link_##name, bufsz, bss_conf)
+
+#define LINK_DEBUGFS_READ_FILE_OPS(name, bufsz)				\
+	WIPHY_DEBUGFS_READ_FILE_OPS(link_##name, bufsz, bss_conf)
 
 #define LINK_DEBUGFS_ADD_FILE_ALIAS(alias, name, parent, mode)		\
 	debugfs_create_file(alias, mode, parent, link_conf,		\
 			    &iwl_dbgfs_link_##name##_ops)
 #define LINK_DEBUGFS_ADD_FILE(name, parent, mode)			\
 	LINK_DEBUGFS_ADD_FILE_ALIAS(#name, name, parent, mode)
+
+static ssize_t iwl_dbgfs_link_fw_id_read(struct ieee80211_bss_conf *link_conf,
+					 size_t buflen, void *buf)
+{
+	struct iwl_mld_link *mld_link;
+
+	mld_link = iwl_mld_link_from_mac80211(link_conf);
+	if (!mld_link)
+		return -EINVAL;
+
+	return scnprintf(buf, buflen, "%d\n", mld_link->fw_id);
+}
+
+LINK_DEBUGFS_READ_FILE_OPS(fw_id, 64);
+
+static ssize_t
+iwl_dbgfs_link_uhr_modes_read(struct ieee80211_bss_conf *link_conf,
+			      size_t count, char *buf)
+{
+	struct iwl_mld_link *mld_link;
+
+	mld_link = iwl_mld_link_from_mac80211(link_conf);
+	if (!mld_link)
+		return -ENOLINK;
+
+	return scnprintf(buf, count, "requested=0x%x\neffective=0x%x\n",
+			 mld_link->uhr_modes_force,
+			 iwl_mld_link_uhr_modes_wanted(link_conf));
+}
+
+static ssize_t iwl_dbgfs_link_uhr_modes_write(struct iwl_mld *mld, char *buf,
+					      size_t count, void *data)
+{
+	struct ieee80211_bss_conf *link_conf = data;
+	struct iwl_mld_link *mld_link = iwl_mld_link_from_mac80211(link_conf);
+	u16 modes;
+	int ret;
+
+	if (!mld_link)
+		return -ENOLINK;
+
+	if (kstrtou16(buf, 0, &modes) ||
+	    modes & ~(IWL_MLD_UHR_MODE_DPS | IWL_MLD_UHR_MODE_NPCA))
+		return -EINVAL;
+
+	if (hweight16(modes) > 1)
+		return -EOPNOTSUPP;
+
+	if (modes == mld_link->uhr_modes_force)
+		return count;
+
+	if (modes && mld_link->uhr_modes_force)
+		return -EBUSY;
+
+	mld_link->uhr_modes_force = modes;
+
+	if (!mld_link->active)
+		return count;
+
+	ret = iwl_mld_change_link_in_fw(mld, link_conf,
+					LINK_CONTEXT_MODIFY_UHR_PARAMS);
+
+	return ret ?: count;
+}
+
+WIPHY_DEBUGFS_READ_WRITE_FILE_OPS(link_uhr_modes, 256, bss_conf);
 
 void iwl_mld_add_link_debugfs(struct ieee80211_hw *hw,
 			      struct ieee80211_vif *vif,
@@ -1007,6 +1077,11 @@ void iwl_mld_add_link_debugfs(struct ieee80211_hw *hw,
 		/* Release the reference from debugfs_lookup */
 		dput(mld_link_dir);
 	}
+
+	LINK_DEBUGFS_ADD_FILE(fw_id, mld_link_dir, 0400);
+
+	if (vif->type == NL80211_IFTYPE_STATION)
+		LINK_DEBUGFS_ADD_FILE(uhr_modes, mld_link_dir, 0600);
 }
 
 static ssize_t _iwl_dbgfs_fixed_rate_write(struct iwl_mld *mld, char *buf,
@@ -1034,7 +1109,6 @@ static ssize_t _iwl_dbgfs_fixed_rate_write(struct iwl_mld *mld, char *buf,
 
 	/* input is in FW format (v2 or v3) so convert to v3 */
 	rate = iwl_v3_rate_from_v2_v3(cpu_to_le32(rate), v3);
-	rate = le32_to_cpu(iwl_v3_rate_to_v2_v3(rate, mld->fw_rates_ver_3));
 
 	ret = iwl_mld_send_tlc_dhc(mld, fw_sta_id,
 				   partial ? IWL_TLC_DEBUG_PARTIAL_FIXED_RATE :
@@ -1049,20 +1123,22 @@ static ssize_t _iwl_dbgfs_fixed_rate_write(struct iwl_mld *mld, char *buf,
 	return ret ? : count;
 }
 
-static ssize_t iwl_dbgfs_fixed_rate_write(struct iwl_mld *mld, char *buf,
-					  size_t count, void *data)
+static ssize_t
+iwl_dbgfs_link_sta_fixed_rate_write(struct iwl_mld *mld, char *buf,
+				    size_t count, void *data)
 {
 	return _iwl_dbgfs_fixed_rate_write(mld, buf, count, data, false);
 }
 
-static ssize_t iwl_dbgfs_fixed_rate_v3_write(struct iwl_mld *mld, char *buf,
-					     size_t count, void *data)
+static ssize_t
+iwl_dbgfs_link_sta_fixed_rate_v3_write(struct iwl_mld *mld, char *buf,
+				       size_t count, void *data)
 {
 	return _iwl_dbgfs_fixed_rate_write(mld, buf, count, data, true);
 }
 
-static ssize_t iwl_dbgfs_tlc_dhc_write(struct iwl_mld *mld, char *buf,
-				       size_t count, void *data)
+static ssize_t iwl_dbgfs_link_sta_tlc_dhc_write(struct iwl_mld *mld, char *buf,
+						size_t count, void *data)
 {
 	struct ieee80211_link_sta *link_sta = data;
 	struct iwl_mld_link_sta *mld_link_sta;
@@ -1089,18 +1165,35 @@ static ssize_t iwl_dbgfs_tlc_dhc_write(struct iwl_mld *mld, char *buf,
 	return ret ? : count;
 }
 
+static ssize_t
+iwl_dbgfs_link_sta_fw_id_read(struct ieee80211_link_sta *link_sta,
+			      size_t buflen, void *buf)
+{
+	struct iwl_mld_link_sta *mld_link_sta;
+
+	mld_link_sta = iwl_mld_link_sta_from_mac80211(link_sta);
+	if (!mld_link_sta)
+		return -EINVAL;
+
+	return scnprintf(buf, buflen, "%u\n", mld_link_sta->fw_id);
+}
+
 #define LINK_STA_DEBUGFS_ADD_FILE_ALIAS(alias, name, parent, mode)	\
 	debugfs_create_file(alias, mode, parent, link_sta,		\
-			    &iwl_dbgfs_##name##_ops)
+			    &iwl_dbgfs_link_sta_##name##_ops)
 #define LINK_STA_DEBUGFS_ADD_FILE(name, parent, mode)			\
 	LINK_STA_DEBUGFS_ADD_FILE_ALIAS(#name, name, parent, mode)
 
 #define LINK_STA_WIPHY_DEBUGFS_WRITE_OPS(name, bufsz)			\
-	WIPHY_DEBUGFS_WRITE_FILE_OPS(name, bufsz, link_sta)
+	WIPHY_DEBUGFS_WRITE_FILE_OPS(link_sta_##name, bufsz, link_sta)
+
+#define LINK_STA_DEBUGFS_READ_OPS(name, bufsz)				\
+	WIPHY_DEBUGFS_READ_FILE_OPS(link_sta_##name, bufsz, link_sta)
 
 LINK_STA_WIPHY_DEBUGFS_WRITE_OPS(tlc_dhc, 64);
 LINK_STA_WIPHY_DEBUGFS_WRITE_OPS(fixed_rate, 64);
 LINK_STA_WIPHY_DEBUGFS_WRITE_OPS(fixed_rate_v3, 64);
+LINK_STA_DEBUGFS_READ_OPS(fw_id, 64);
 
 void iwl_mld_add_link_sta_debugfs(struct ieee80211_hw *hw,
 				  struct ieee80211_vif *vif,
@@ -1110,4 +1203,5 @@ void iwl_mld_add_link_sta_debugfs(struct ieee80211_hw *hw,
 	LINK_STA_DEBUGFS_ADD_FILE(fixed_rate, dir, 0200);
 	LINK_STA_DEBUGFS_ADD_FILE(fixed_rate_v3, dir, 0200);
 	LINK_STA_DEBUGFS_ADD_FILE(tlc_dhc, dir, 0200);
+	LINK_STA_DEBUGFS_ADD_FILE(fw_id, dir, 0400);
 }

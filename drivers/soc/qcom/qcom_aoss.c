@@ -47,7 +47,7 @@
 /* 64 bytes is enough to store the requests and provides padding to 4 bytes */
 #define QMP_MSG_LEN			64
 
-#define QMP_NUM_COOLING_RESOURCES	2
+#define QMP_NUM_COOLING_RESOURCES	3	/* cx, mx, ebi */
 
 #define QMP_DEBUGFS_FILES		4
 
@@ -355,7 +355,7 @@ static int qmp_cdev_set_cur_state(struct thermal_cooling_device *cdev,
 	/* Normalize state */
 	cdev_state = !!state;
 
-	if (qmp_cdev->state == state)
+	if (qmp_cdev->state == cdev_state)
 		return 0;
 
 	ret = qmp_send(qmp_cdev->qmp, "{class: volt_flr, event:zero_temp, res:%s, value:%s}",
@@ -381,7 +381,7 @@ static int qmp_cooling_device_add(struct qmp *qmp,
 	qmp_cdev->qmp = qmp;
 	qmp_cdev->state = !qmp_cdev_max_state;
 	qmp_cdev->name = cdev_name;
-	qmp_cdev->cdev = devm_thermal_of_cooling_device_register
+	qmp_cdev->cdev = devm_thermal_of_child_cooling_device_register
 				(qmp->dev, node,
 				cdev_name,
 				qmp_cdev, &qmp_cooling_device_ops);
@@ -401,9 +401,8 @@ static int qmp_cooling_devices_register(struct qmp *qmp)
 
 	np = qmp->dev->of_node;
 
-	qmp->cooling_devs = devm_kcalloc(qmp->dev, QMP_NUM_COOLING_RESOURCES,
-					 sizeof(*qmp->cooling_devs),
-					 GFP_KERNEL);
+	qmp->cooling_devs = devm_kzalloc_objs(qmp->dev, *qmp->cooling_devs,
+					      QMP_NUM_COOLING_RESOURCES);
 
 	if (!qmp->cooling_devs)
 		return -ENOMEM;
@@ -411,32 +410,18 @@ static int qmp_cooling_devices_register(struct qmp *qmp)
 	for_each_available_child_of_node_scoped(np, child) {
 		if (!of_property_present(child, "#cooling-cells"))
 			continue;
+		if (count >= QMP_NUM_COOLING_RESOURCES) {
+			dev_warn(qmp->dev, "ignoring extra cooling device %pOFn\n",
+				 child);
+			break;
+		}
 		ret = qmp_cooling_device_add(qmp, &qmp->cooling_devs[count++],
 					     child);
 		if (ret)
-			goto unroll;
+			return ret;
 	}
 
-	if (!count)
-		devm_kfree(qmp->dev, qmp->cooling_devs);
-
 	return 0;
-
-unroll:
-	while (--count >= 0)
-		thermal_cooling_device_unregister
-			(qmp->cooling_devs[count].cdev);
-	devm_kfree(qmp->dev, qmp->cooling_devs);
-
-	return ret;
-}
-
-static void qmp_cooling_devices_remove(struct qmp *qmp)
-{
-	int i;
-
-	for (i = 0; i < QMP_NUM_COOLING_RESOURCES; i++)
-		thermal_cooling_device_unregister(qmp->cooling_devs[i].cdev);
 }
 
 /**
@@ -498,7 +483,7 @@ struct qmp_debugfs_entry {
 
 static const struct qmp_debugfs_entry qmp_debugfs_entries[QMP_DEBUGFS_FILES] = {
 	{ "ddr_frequency_mhz", "{class: ddr, res: fixed, val: %u}", false },
-	{ "prevent_aoss_sleep", "{class: aoss_slp, res: sleep: %s}", true, "enable", "disable" },
+	{ "prevent_aoss_sleep", "{class: aoss_slp, res: sleep, val: %s}", true, "disable", "enable" },
 	{ "prevent_cx_collapse", "{class: cx_mol, res: cx, val: %s}", true, "mol", "off" },
 	{ "prevent_ddr_collapse", "{class: ddr_mol, res: ddr, val: %s}", true, "mol", "off" },
 };
@@ -573,13 +558,21 @@ static void qmp_debugfs_create(struct qmp *qmp)
 	}
 }
 
+static void qmp_teardown_channel(void *data)
+{
+	struct qmp *qmp = data;
+
+	qmp_close(qmp);
+	mbox_free_channel(qmp->mbox_chan);
+}
+
 static int qmp_probe(struct platform_device *pdev)
 {
 	struct qmp *qmp;
 	int irq;
 	int ret;
 
-	qmp = devm_kzalloc(&pdev->dev, sizeof(*qmp), GFP_KERNEL);
+	qmp = devm_kzalloc_obj(&pdev->dev, *qmp);
 	if (!qmp)
 		return -ENOMEM;
 
@@ -602,18 +595,24 @@ static int qmp_probe(struct platform_device *pdev)
 	irq = platform_get_irq(pdev, 0);
 	ret = devm_request_irq(&pdev->dev, irq, qmp_intr, 0,
 			       "aoss-qmp", qmp);
-	if (ret < 0) {
-		dev_err(&pdev->dev, "failed to request interrupt\n");
+	if (ret < 0)
 		goto err_free_mbox;
-	}
 
 	ret = qmp_open(qmp);
 	if (ret < 0)
 		goto err_free_mbox;
 
+	/*
+	 * Registered before the cooling devices, so devres closes the channel
+	 * after they are released, and also on any later probe failure.
+	 */
+	ret = devm_add_action_or_reset(&pdev->dev, qmp_teardown_channel, qmp);
+	if (ret)
+		return ret;
+
 	ret = qmp_qdss_clk_add(qmp);
 	if (ret)
-		goto err_close_qmp;
+		return ret;
 
 	ret = qmp_cooling_devices_register(qmp);
 	if (ret)
@@ -625,8 +624,6 @@ static int qmp_probe(struct platform_device *pdev)
 
 	return 0;
 
-err_close_qmp:
-	qmp_close(qmp);
 err_free_mbox:
 	mbox_free_channel(qmp->mbox_chan);
 
@@ -640,10 +637,6 @@ static void qmp_remove(struct platform_device *pdev)
 	debugfs_remove_recursive(qmp->debugfs_root);
 
 	qmp_qdss_clk_remove(qmp);
-	qmp_cooling_devices_remove(qmp);
-
-	qmp_close(qmp);
-	mbox_free_channel(qmp->mbox_chan);
 }
 
 static const struct of_device_id qmp_dt_match[] = {

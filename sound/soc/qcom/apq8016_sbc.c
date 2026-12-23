@@ -202,13 +202,21 @@ static int msm8916_qdsp6_startup(struct snd_pcm_substream *substream)
 	if (mi2s < 0)
 		return mi2s;
 
-	if (++data->mi2s_clk_count[mi2s] > 1)
+	if (data->mi2s_clk_count[mi2s]) {
+		data->mi2s_clk_count[mi2s]++;
+
 		return 0;
+	}
 
 	ret = snd_soc_dai_set_sysclk(cpu_dai, LPAIF_BIT_CLK, MI2S_BCLK_RATE, 0);
-	if (ret)
+	if (ret) {
 		dev_err(card->dev, "Failed to enable LPAIF bit clk: %d\n", ret);
-	return ret;
+		return ret;
+	}
+
+	data->mi2s_clk_count[mi2s]++;
+
+	return 0;
 }
 
 static void msm8916_qdsp6_shutdown(struct snd_pcm_substream *substream)
@@ -296,7 +304,7 @@ static int apq8016_sbc_platform_probe(struct platform_device *pdev)
 	if (!add_ops)
 		return -EINVAL;
 
-	data = devm_kzalloc(dev, sizeof(*data), GFP_KERNEL);
+	data = devm_kzalloc_obj(dev, *data);
 	if (!data)
 		return -ENOMEM;
 

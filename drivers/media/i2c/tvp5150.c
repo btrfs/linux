@@ -1104,6 +1104,7 @@ static void tvp5150_set_hw_selection(struct v4l2_subdev *sd,
 }
 
 static int tvp5150_set_selection(struct v4l2_subdev *sd,
+				 const struct v4l2_subdev_client_info *ci,
 				 struct v4l2_subdev_state *sd_state,
 				 struct v4l2_subdev_selection *sel)
 {
@@ -1156,6 +1157,7 @@ static int tvp5150_set_selection(struct v4l2_subdev *sd,
 }
 
 static int tvp5150_get_selection(struct v4l2_subdev *sd,
+				 const struct v4l2_subdev_client_info *ci,
 				 struct v4l2_subdev_state *sd_state,
 				 struct v4l2_subdev_selection *sel)
 {
@@ -1724,7 +1726,6 @@ static const struct v4l2_subdev_vbi_ops tvp5150_vbi_ops = {
 static const struct v4l2_subdev_pad_ops tvp5150_pad_ops = {
 	.enum_mbus_code = tvp5150_enum_mbus_code,
 	.enum_frame_size = tvp5150_enum_frame_size,
-	.set_fmt = tvp5150_fill_fmt,
 	.get_fmt = tvp5150_fill_fmt,
 	.get_selection = tvp5150_get_selection,
 	.set_selection = tvp5150_set_selection,
@@ -2130,7 +2131,7 @@ static int tvp5150_probe(struct i2c_client *c)
 	if (res)
 		return res;
 
-	core = devm_kzalloc(&c->dev, sizeof(*core), GFP_KERNEL);
+	core = devm_kzalloc_obj(&c->dev, *core);
 	if (!core)
 		return -ENOMEM;
 
@@ -2157,11 +2158,11 @@ static int tvp5150_probe(struct i2c_client *c)
 
 	res = tvp5150_mc_init(core);
 	if (res)
-		return res;
+		goto err_free_connectors;
 
 	res = tvp5150_detect_version(core);
 	if (res < 0)
-		return res;
+		goto err_free_connectors;
 
 	/*
 	 * Iterate over all available connectors in case they are supported and
@@ -2231,6 +2232,9 @@ static int tvp5150_probe(struct i2c_client *c)
 
 err:
 	v4l2_ctrl_handler_free(&core->hdl);
+err_free_connectors:
+	for (i = 0; i < core->connectors_num; i++)
+		v4l2_fwnode_connector_free(&core->connectors[i].base);
 	return res;
 }
 
@@ -2265,7 +2269,7 @@ static const struct dev_pm_ops tvp5150_pm_ops = {
 };
 
 static const struct i2c_device_id tvp5150_id[] = {
-	{ "tvp5150" },
+	{ .name = "tvp5150" },
 	{ }
 };
 MODULE_DEVICE_TABLE(i2c, tvp5150_id);

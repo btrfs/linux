@@ -21,11 +21,13 @@
 #include <linux/interrupt.h>
 #include <linux/kernel.h>
 #include <linux/module.h>
+#include <linux/minmax.h>
 #include <linux/of.h>
 #include <linux/platform_device.h>
 #include <linux/pm_runtime.h>
 #include <linux/reset.h>
 #include <linux/string.h>
+#include <linux/unaligned.h>
 
 #define DRIVER_NAME             "stm32-cryp"
 
@@ -157,6 +159,7 @@ struct stm32_cryp_caps {
 	bool			linear_aes_key;
 	bool			kp_mode;
 	bool			iv_protection;
+	bool			broken_ctr_carry;
 	bool			swap_final;
 	bool			padding_wa;
 	u32			cr;
@@ -176,6 +179,7 @@ struct stm32_cryp_caps {
 };
 
 struct stm32_cryp_ctx {
+	struct crypto_sync_skcipher *ctr_fallback;
 	struct stm32_cryp       *cryp;
 	int                     keylen;
 	__be32                  key[AES_KEYSIZE_256 / sizeof(u32)];
@@ -360,19 +364,13 @@ static int stm32_cryp_it_start(struct stm32_cryp *cryp);
 
 static struct stm32_cryp *stm32_cryp_find_dev(struct stm32_cryp_ctx *ctx)
 {
-	struct stm32_cryp *tmp, *cryp = NULL;
+	struct stm32_cryp *cryp;
 
 	spin_lock_bh(&cryp_list.lock);
-	if (!ctx->cryp) {
-		list_for_each_entry(tmp, &cryp_list.dev_list, list) {
-			cryp = tmp;
-			break;
-		}
-		ctx->cryp = cryp;
-	} else {
-		cryp = ctx->cryp;
-	}
-
+	if (!ctx->cryp)
+		ctx->cryp = list_first_entry_or_null(&cryp_list.dev_list,
+						     struct stm32_cryp, list);
+	cryp = ctx->cryp;
 	spin_unlock_bh(&cryp_list.lock);
 
 	return cryp;
@@ -987,8 +985,7 @@ static int stm32_cryp_header_dma_start(struct stm32_cryp *cryp)
 		return -EINVAL;
 	}
 
-	tx_in->callback_param = cryp;
-	tx_in->callback = stm32_cryp_header_dma_callback;
+	dmaengine_desc_set_callback(tx_in, stm32_cryp_header_dma_callback, NULL, cryp);
 
 	/* Advance scatterwalk to not DMA'ed data */
 	align_size = ALIGN_DOWN(cryp->header_in, cryp->hw_blocksize);
@@ -1039,8 +1036,7 @@ static int stm32_cryp_dma_start(struct stm32_cryp *cryp)
 	}
 
 	/* No callback necessary */
-	tx_in->callback_param = cryp;
-	tx_in->callback = NULL;
+	dmaengine_desc_set_callback(tx_in, NULL, NULL, cryp);
 
 	tx_out = dmaengine_prep_slave_sg(cryp->dma_lch_out, cryp->out_sg, cryp->out_sg_len,
 					 DMA_DEV_TO_MEM, DMA_PREP_INTERRUPT | DMA_CTRL_ACK);
@@ -1050,8 +1046,7 @@ static int stm32_cryp_dma_start(struct stm32_cryp *cryp)
 	}
 
 	reinit_completion(&cryp->dma_completion);
-	tx_out->callback = stm32_cryp_dma_callback;
-	tx_out->callback_param = cryp;
+	dmaengine_desc_set_callback(tx_out, stm32_cryp_dma_callback, NULL, cryp);
 
 	/* Advance scatterwalk to not DMA'ed data */
 	align_size = ALIGN_DOWN(cryp->payload_in, cryp->hw_blocksize);
@@ -1102,6 +1097,29 @@ static int stm32_cryp_init_tfm(struct crypto_skcipher *tfm)
 	crypto_skcipher_set_reqsize(tfm, sizeof(struct stm32_cryp_reqctx));
 
 	return 0;
+}
+
+static int stm32_cryp_ctr_init(struct crypto_skcipher *tfm)
+{
+	struct stm32_cryp_ctx *ctx = crypto_skcipher_ctx(tfm);
+	struct stm32_cryp *cryp = stm32_cryp_find_dev(ctx);
+
+	if (!cryp)
+		return -ENODEV;
+
+	stm32_cryp_init_tfm(tfm);
+	if (!cryp->caps->broken_ctr_carry)
+		return 0;
+
+	ctx->ctr_fallback = crypto_alloc_sync_skcipher("ctr-aes-lib", 0, 0);
+	return PTR_ERR_OR_ZERO(ctx->ctr_fallback);
+}
+
+static void stm32_cryp_ctr_exit(struct crypto_skcipher *tfm)
+{
+	struct stm32_cryp_ctx *ctx = crypto_skcipher_ctx(tfm);
+
+	crypto_free_sync_skcipher(ctx->ctr_fallback);
 }
 
 static int stm32_cryp_aead_one_req(struct crypto_engine *engine, void *areq);
@@ -1156,11 +1174,20 @@ static int stm32_cryp_setkey(struct crypto_skcipher *tfm, const u8 *key,
 static int stm32_cryp_aes_setkey(struct crypto_skcipher *tfm, const u8 *key,
 				 unsigned int keylen)
 {
+	struct stm32_cryp_ctx *ctx = crypto_skcipher_ctx(tfm);
+	int err;
+
 	if (keylen != AES_KEYSIZE_128 && keylen != AES_KEYSIZE_192 &&
 	    keylen != AES_KEYSIZE_256)
 		return -EINVAL;
-	else
-		return stm32_cryp_setkey(tfm, key, keylen);
+
+	if (ctx->ctr_fallback) {
+		err = crypto_sync_skcipher_setkey(ctx->ctr_fallback, key, keylen);
+		if (err)
+			return err;
+	}
+
+	return stm32_cryp_setkey(tfm, key, keylen);
 }
 
 static int stm32_cryp_des_setkey(struct crypto_skcipher *tfm, const u8 *key,
@@ -1274,20 +1301,39 @@ static int stm32_cryp_aes_cbc_decrypt(struct skcipher_request *req)
 	return stm32_cryp_crypt(req, FLG_AES | FLG_CBC);
 }
 
-static int stm32_cryp_aes_ctr_encrypt(struct skcipher_request *req)
+static int stm32_cryp_aes_ctr_crypt(struct skcipher_request *req,
+				    unsigned long mode)
 {
-	if (req->cryptlen == 0)
+	struct stm32_cryp_ctx *ctx = crypto_skcipher_ctx(crypto_skcipher_reqtfm(req));
+	unsigned int blocks = DIV_ROUND_UP((u64)req->cryptlen, AES_BLOCK_SIZE);
+
+	if (!blocks)
 		return 0;
 
-	return stm32_cryp_crypt(req, FLG_AES | FLG_CTR | FLG_ENCRYPT);
+	/* Include the carry into the IV returned after the last block. */
+	if (ctx->ctr_fallback && blocks > U32_MAX - get_unaligned_be32(req->iv + 12)) {
+		SYNC_SKCIPHER_REQUEST_ON_STACK(subreq, ctx->ctr_fallback);
+		int err;
+
+		skcipher_request_set_sync_tfm(subreq, ctx->ctr_fallback);
+		skcipher_request_set_callback(subreq, req->base.flags, NULL, NULL);
+		skcipher_request_set_crypt(subreq, req->src, req->dst, req->cryptlen, req->iv);
+		err = crypto_skcipher_encrypt(subreq);
+		skcipher_request_zero(subreq);
+		return err;
+	}
+
+	return stm32_cryp_crypt(req, FLG_AES | FLG_CTR | mode);
+}
+
+static int stm32_cryp_aes_ctr_encrypt(struct skcipher_request *req)
+{
+	return stm32_cryp_aes_ctr_crypt(req, FLG_ENCRYPT);
 }
 
 static int stm32_cryp_aes_ctr_decrypt(struct skcipher_request *req)
 {
-	if (req->cryptlen == 0)
-		return 0;
-
-	return stm32_cryp_crypt(req, FLG_AES | FLG_CTR);
+	return stm32_cryp_aes_ctr_crypt(req, 0);
 }
 
 static int stm32_cryp_aes_gcm_encrypt(struct aead_request *req)
@@ -1497,7 +1543,7 @@ static int stm32_cryp_truncate_sg(struct scatterlist **new_sg, size_t *new_sg_le
 		return alloc_sg_len;
 
 	/* We allocate to much sg entry, but it is easier */
-	*new_sg = kmalloc_array((size_t)alloc_sg_len, sizeof(struct scatterlist), GFP_KERNEL);
+	*new_sg = kmalloc_objs(struct scatterlist, (size_t)alloc_sg_len);
 	if (!*new_sg)
 		return -ENOMEM;
 
@@ -1922,20 +1968,19 @@ static void stm32_cryp_irq_read_data(struct stm32_cryp *cryp)
 	u32 block[AES_BLOCK_32];
 
 	readsl(cryp->regs + cryp->caps->dout, block, cryp->hw_blocksize / sizeof(u32));
-	memcpy_to_scatterwalk(&cryp->out_walk, block, min_t(size_t, cryp->hw_blocksize,
-							    cryp->payload_out));
-	cryp->payload_out -= min_t(size_t, cryp->hw_blocksize,
-				   cryp->payload_out);
+	memcpy_to_scatterwalk(&cryp->out_walk, block, min(cryp->hw_blocksize,
+							  cryp->payload_out));
+	cryp->payload_out -= min(cryp->hw_blocksize, cryp->payload_out);
 }
 
 static void stm32_cryp_irq_write_block(struct stm32_cryp *cryp)
 {
 	u32 block[AES_BLOCK_32] = {0};
 
-	memcpy_from_scatterwalk(block, &cryp->in_walk, min_t(size_t, cryp->hw_blocksize,
-							     cryp->payload_in));
+	memcpy_from_scatterwalk(block, &cryp->in_walk, min(cryp->hw_blocksize,
+							   cryp->payload_in));
 	writesl(cryp->regs + cryp->caps->din, block, cryp->hw_blocksize / sizeof(u32));
-	cryp->payload_in -= min_t(size_t, cryp->hw_blocksize, cryp->payload_in);
+	cryp->payload_in -= min(cryp->hw_blocksize, cryp->payload_in);
 }
 
 static void stm32_cryp_irq_write_gcm_padded_data(struct stm32_cryp *cryp)
@@ -1980,10 +2025,9 @@ static void stm32_cryp_irq_write_gcm_padded_data(struct stm32_cryp *cryp)
 	 */
 	readsl(cryp->regs + cryp->caps->dout, block, cryp->hw_blocksize / sizeof(u32));
 
-	memcpy_to_scatterwalk(&cryp->out_walk, block, min_t(size_t, cryp->hw_blocksize,
-							    cryp->payload_out));
-	cryp->payload_out -= min_t(size_t, cryp->hw_blocksize,
-				   cryp->payload_out);
+	memcpy_to_scatterwalk(&cryp->out_walk, block, min(cryp->hw_blocksize,
+							  cryp->payload_out));
+	cryp->payload_out -= min(cryp->hw_blocksize, cryp->payload_out);
 
 	/* d) change mode back to AES GCM */
 	cfg &= ~CR_ALGO_MASK;
@@ -2078,9 +2122,9 @@ static void stm32_cryp_irq_write_ccm_padded_data(struct stm32_cryp *cryp)
 	 */
 	readsl(cryp->regs + cryp->caps->dout, block, cryp->hw_blocksize / sizeof(u32));
 
-	memcpy_to_scatterwalk(&cryp->out_walk, block, min_t(size_t, cryp->hw_blocksize,
-							    cryp->payload_out));
-	cryp->payload_out -= min_t(size_t, cryp->hw_blocksize, cryp->payload_out);
+	memcpy_to_scatterwalk(&cryp->out_walk, block, min(cryp->hw_blocksize,
+							  cryp->payload_out));
+	cryp->payload_out -= min(cryp->hw_blocksize, cryp->payload_out);
 
 	/* d) Load again CRYP_CSGCMCCMxR */
 	for (i = 0; i < ARRAY_SIZE(cstmp2); i++)
@@ -2158,7 +2202,7 @@ static void stm32_cryp_irq_write_gcmccm_header(struct stm32_cryp *cryp)
 	u32 block[AES_BLOCK_32] = {0};
 	size_t written;
 
-	written = min_t(size_t, AES_BLOCK_SIZE, cryp->header_in);
+	written = min(AES_BLOCK_SIZE, cryp->header_in);
 
 	memcpy_from_scatterwalk(block, &cryp->in_walk, written);
 
@@ -2337,7 +2381,8 @@ static struct skcipher_engine_alg crypto_algs[] = {
 		.base.cra_alignmask	= 0,
 		.base.cra_module	= THIS_MODULE,
 
-		.init			= stm32_cryp_init_tfm,
+		.init			= stm32_cryp_ctr_init,
+		.exit			= stm32_cryp_ctr_exit,
 		.min_keysize		= AES_MIN_KEY_SIZE,
 		.max_keysize		= AES_MAX_KEY_SIZE,
 		.ivsize			= AES_BLOCK_SIZE,
@@ -2491,6 +2536,7 @@ static struct aead_engine_alg aead_algs[] = {
 };
 
 static const struct stm32_cryp_caps ux500_data = {
+	.broken_ctr_carry = true,
 	.aeads_support = false,
 	.linear_aes_key = true,
 	.kp_mode = false,
@@ -2574,7 +2620,7 @@ static int stm32_cryp_probe(struct platform_device *pdev)
 	struct reset_control *rst;
 	int irq, ret;
 
-	cryp = devm_kzalloc(dev, sizeof(*cryp), GFP_KERNEL);
+	cryp = devm_kzalloc_obj(dev, *cryp);
 	if (!cryp)
 		return -ENOMEM;
 
@@ -2597,10 +2643,8 @@ static int stm32_cryp_probe(struct platform_device *pdev)
 	ret = devm_request_threaded_irq(dev, irq, stm32_cryp_irq,
 					stm32_cryp_irq_thread, IRQF_ONESHOT,
 					dev_name(dev), cryp);
-	if (ret) {
-		dev_err(dev, "Cannot grab IRQ\n");
+	if (ret)
 		return ret;
-	}
 
 	cryp->clk = devm_clk_get(dev, NULL);
 	if (IS_ERR(cryp->clk)) {

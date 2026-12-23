@@ -55,6 +55,9 @@ static void event_seq_changed(struct venus_core *core, struct venus_inst *inst,
 	if (!num_properties_changed)
 		goto error;
 
+	if (pkt->shdr.hdr.size < sizeof(*pkt))
+		goto error;
+
 	data_ptr = (u8 *)&pkt->ext_event_data[0];
 	rem_bytes = pkt->shdr.hdr.size - sizeof(*pkt);
 
@@ -228,6 +231,9 @@ static void hfi_event_notify(struct venus_core *core, struct venus_inst *inst,
 	struct hfi_msg_event_notify_pkt *pkt = packet;
 
 	if (!packet)
+		return;
+
+	if (!inst && pkt->event_id != HFI_EVENT_SYS_ERROR)
 		return;
 
 	switch (pkt->event_id) {
@@ -690,7 +696,7 @@ struct hfi_done_handler {
 	u32 pkt;
 	u32 pkt_sz;
 	u32 pkt_sz2;
-	void (*done)(struct venus_core *, struct venus_inst *, void *);
+	void (*done)(struct venus_core *core, struct venus_inst *inst, void *packet);
 	bool is_sys_pkt;
 };
 

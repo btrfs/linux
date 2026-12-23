@@ -10,7 +10,8 @@
 const unsigned int test_server_port = 7010;
 int __test_listen_socket(int backlog, void *addr, size_t addr_sz)
 {
-	int err, sk = socket(test_family, SOCK_STREAM, IPPROTO_TCP);
+	int err, sk = socket(((struct sockaddr *)addr)->sa_family,
+			     SOCK_STREAM, IPPROTO_TCP);
 	long flags;
 
 	if (sk < 0)
@@ -252,7 +253,7 @@ static int test_get_ao_keys_nr(int sk)
 
 int test_get_one_ao(int sk, struct tcp_ao_getsockopt *out,
 		void *addr, size_t addr_sz, uint8_t prefix,
-		uint8_t sndid, uint8_t rcvid)
+		uint8_t sndid, uint8_t rcvid, uint8_t keyflags, int ifindex)
 {
 	struct tcp_ao_getsockopt tmp = {};
 	socklen_t tmp_sz = sizeof(tmp);
@@ -262,6 +263,8 @@ int test_get_one_ao(int sk, struct tcp_ao_getsockopt *out,
 	tmp.prefix = prefix;
 	tmp.sndid  = sndid;
 	tmp.rcvid  = rcvid;
+	tmp.keyflags = keyflags;
+	tmp.ifindex = ifindex;
 	tmp.nkeys  = 1;
 
 	ret = getsockopt(sk, IPPROTO_TCP, TCP_AO_GET_KEYS, &tmp, &tmp_sz);
@@ -300,6 +303,8 @@ int test_set_ao_info(int sk, struct tcp_ao_info_opt *in)
 int test_cmp_getsockopt_setsockopt(const struct tcp_ao_add *a,
 				   const struct tcp_ao_getsockopt *b)
 {
+	const struct sockaddr_in6 *a6 = (void *)&a->addr;
+	const struct sockaddr_in *b4 = (void *)&b->addr;
 	bool is_kdf_aes_128_cmac = false;
 	bool is_cmac_aes = false;
 
@@ -341,7 +346,14 @@ do {									\
 				b->key, a->key);
 		return -1;
 	}
-	if (memcmp(&b->addr, &a->addr, sizeof(b->addr))) {
+	if (a6->sin6_family == AF_INET6 &&
+	    IN6_IS_ADDR_V4MAPPED(&a6->sin6_addr)) {
+		if (b4->sin_family != AF_INET ||
+		    b4->sin_addr.s_addr != a6->sin6_addr.s6_addr32[3]) {
+			test_fail("getsockopt(): returned address is different");
+			return -1;
+		}
+	} else if (memcmp(&b->addr, &a->addr, sizeof(b->addr))) {
 		test_fail("getsockopt(): returned address is different");
 		return -1;
 	}

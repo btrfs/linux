@@ -4,11 +4,6 @@
  *
  * Copyright (C) 2015, Google, Inc.
  * Copyright (C) 2015, Motorola Mobility
- *
- * Written by Uday Savagaonkar, 2014.
- * Modified by Jaegeuk Kim, 2015.
- *
- * This has not yet undergone a rigorous security audit.
  */
 
 #include <crypto/sha2.h>
@@ -16,6 +11,7 @@
 #include <linux/export.h>
 #include <linux/namei.h>
 #include <linux/scatterlist.h>
+#include <linux/base64.h>
 
 #include "fscrypt_private.h"
 
@@ -71,11 +67,11 @@ struct fscrypt_nokey_name {
 
 /* Encoded size of max-size no-key name */
 #define FSCRYPT_NOKEY_NAME_MAX_ENCODED \
-		FSCRYPT_BASE64URL_CHARS(FSCRYPT_NOKEY_NAME_MAX)
+		BASE64_CHARS(FSCRYPT_NOKEY_NAME_MAX)
 
 static inline bool fscrypt_is_dot_dotdot(const struct qstr *str)
 {
-	return is_dot_dotdot(str->name, str->len);
+	return name_is_dot_dotdot(str->name, str->len);
 }
 
 /**
@@ -128,8 +124,9 @@ EXPORT_SYMBOL_GPL(fscrypt_fname_encrypt);
  * @inode: inode of the parent directory (for regular filenames)
  *	   or of the symlink (for symlink targets)
  * @iname: the encrypted filename to decrypt
- * @oname: (output) the decrypted filename.  The caller must have allocated
- *	   enough space for this, e.g. using fscrypt_fname_alloc_buffer().
+ * @oname: output buffer for the decrypted filename.  Its size, @oname->len,
+ *	   must be at least @iname->len.  On success, @oname->len is set to the
+ *	   actual length of the decrypted filename.
  *
  * Return: 0 on success, -errno on failure
  */
@@ -144,13 +141,16 @@ static int fname_decrypt(const struct inode *inode,
 	struct scatterlist src_sg, dst_sg;
 	int err;
 
+	if (WARN_ON_ONCE(oname->len < iname->len))
+		return -ENOBUFS;
+
 	fscrypt_generate_iv(&iv, 0, ci);
 
 	skcipher_request_set_callback(
 		req, CRYPTO_TFM_REQ_MAY_BACKLOG | CRYPTO_TFM_REQ_MAY_SLEEP,
 		NULL, NULL);
 	sg_init_one(&src_sg, iname->name, iname->len);
-	sg_init_one(&dst_sg, oname->name, oname->len);
+	sg_init_one(&dst_sg, oname->name, iname->len);
 	skcipher_request_set_crypt(req, &src_sg, &dst_sg, iname->len, &iv);
 	err = crypto_skcipher_decrypt(req);
 	if (err) {
@@ -160,84 +160,6 @@ static int fname_decrypt(const struct inode *inode,
 
 	oname->len = strnlen(oname->name, iname->len);
 	return 0;
-}
-
-static const char base64url_table[65] =
-	"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_";
-
-#define FSCRYPT_BASE64URL_CHARS(nbytes)	DIV_ROUND_UP((nbytes) * 4, 3)
-
-/**
- * fscrypt_base64url_encode() - base64url-encode some binary data
- * @src: the binary data to encode
- * @srclen: the length of @src in bytes
- * @dst: (output) the base64url-encoded string.  Not NUL-terminated.
- *
- * Encodes data using base64url encoding, i.e. the "Base 64 Encoding with URL
- * and Filename Safe Alphabet" specified by RFC 4648.  '='-padding isn't used,
- * as it's unneeded and not required by the RFC.  base64url is used instead of
- * base64 to avoid the '/' character, which isn't allowed in filenames.
- *
- * Return: the length of the resulting base64url-encoded string in bytes.
- *	   This will be equal to FSCRYPT_BASE64URL_CHARS(srclen).
- */
-static int fscrypt_base64url_encode(const u8 *src, int srclen, char *dst)
-{
-	u32 ac = 0;
-	int bits = 0;
-	int i;
-	char *cp = dst;
-
-	for (i = 0; i < srclen; i++) {
-		ac = (ac << 8) | src[i];
-		bits += 8;
-		do {
-			bits -= 6;
-			*cp++ = base64url_table[(ac >> bits) & 0x3f];
-		} while (bits >= 6);
-	}
-	if (bits)
-		*cp++ = base64url_table[(ac << (6 - bits)) & 0x3f];
-	return cp - dst;
-}
-
-/**
- * fscrypt_base64url_decode() - base64url-decode a string
- * @src: the string to decode.  Doesn't need to be NUL-terminated.
- * @srclen: the length of @src in bytes
- * @dst: (output) the decoded binary data
- *
- * Decodes a string using base64url encoding, i.e. the "Base 64 Encoding with
- * URL and Filename Safe Alphabet" specified by RFC 4648.  '='-padding isn't
- * accepted, nor are non-encoding characters such as whitespace.
- *
- * This implementation hasn't been optimized for performance.
- *
- * Return: the length of the resulting decoded binary data in bytes,
- *	   or -1 if the string isn't a valid base64url string.
- */
-static int fscrypt_base64url_decode(const char *src, int srclen, u8 *dst)
-{
-	u32 ac = 0;
-	int bits = 0;
-	int i;
-	u8 *bp = dst;
-
-	for (i = 0; i < srclen; i++) {
-		const char *p = strchr(base64url_table, src[i]);
-
-		if (p == NULL || src[i] == 0)
-			return -1;
-		ac = (ac << 6) | (p - base64url_table);
-		bits += 6;
-		if (bits >= 8) {
-			bits -= 8;
-			*bp++ = (u8)(ac >> bits);
-		}
-	}
-	if (ac & ((1 << bits) - 1))
-		return -1;
-	return bp - dst;
 }
 
 bool __fscrypt_fname_encrypted_size(const union fscrypt_policy *policy,
@@ -267,8 +189,8 @@ bool __fscrypt_fname_encrypted_size(const union fscrypt_policy *policy,
  * Filenames that are shorter than the maximum length may have their lengths
  * increased slightly by encryption, due to padding that is applied.
  *
- * Return: false if the orig_len is greater than max_len. Otherwise, true and
- *	   fill out encrypted_len_ret with the length (up to max_len).
+ * Return: %false if @orig_len is greater than @max_len.  Otherwise, %true and
+ *	   fill out @encrypted_len_ret with the length (up to @max_len).
  */
 bool fscrypt_fname_encrypted_size(const struct inode *inode, u32 orig_len,
 				  u32 max_len, u32 *encrypted_len_ret)
@@ -332,8 +254,12 @@ EXPORT_SYMBOL(fscrypt_fname_free_buffer);
  * @iname: encrypted filename to convert.  May also be "." or "..", which
  *	   aren't actually encrypted.
  * @oname: output buffer for the user-presentable filename.  The caller must
- *	   have allocated enough space for this, e.g. using
- *	   fscrypt_fname_alloc_buffer().
+ *	   have allocated @oname->name and set @oname->len to its size.  If the
+ *	   inode's encryption key is known to have already been set up, then
+ *	   @iname->len bytes suffices; otherwise, max(@iname->len, NAME_MAX)
+ *	   bytes suffices (preferably just use fscrypt_fname_alloc_buffer()).
+ *	   On success, the user-presentable filename (not NUL-terminated) is
+ *	   written to @oname->name, and @oname->len is set to its actual length.
  *
  * If the key is available, we'll decrypt the disk name.  Otherwise, we'll
  * encode it for presentation in fscrypt_nokey_name format.
@@ -351,6 +277,8 @@ int fscrypt_fname_disk_to_usr(const struct inode *inode,
 	u32 size; /* size of the unencoded no-key name */
 
 	if (fscrypt_is_dot_dotdot(&qname)) {
+		if (WARN_ON_ONCE(oname->len < iname->len))
+			return -ENOBUFS;
 		oname->name[0] = '.';
 		oname->name[iname->len - 1] = '.';
 		oname->len = iname->len;
@@ -387,8 +315,10 @@ int fscrypt_fname_disk_to_usr(const struct inode *inode,
 		       nokey_name.sha256);
 		size = FSCRYPT_NOKEY_NAME_MAX;
 	}
-	oname->len = fscrypt_base64url_encode((const u8 *)&nokey_name, size,
-					      oname->name);
+	if (WARN_ON_ONCE(oname->len < BASE64_CHARS(size)))
+		return -ENOBUFS;
+	oname->len = base64_encode((const u8 *)&nokey_name, size,
+				   oname->name, false, BASE64_URLSAFE);
 	return 0;
 }
 EXPORT_SYMBOL(fscrypt_fname_disk_to_usr);
@@ -467,8 +397,8 @@ int fscrypt_setup_filename(struct inode *dir, const struct qstr *iname,
 	if (fname->crypto_buf.name == NULL)
 		return -ENOMEM;
 
-	ret = fscrypt_base64url_decode(iname->name, iname->len,
-				       fname->crypto_buf.name);
+	ret = base64_decode(iname->name, iname->len,
+			    fname->crypto_buf.name, false, BASE64_URLSAFE);
 	if (ret < (int)offsetof(struct fscrypt_nokey_name, bytes[1]) ||
 	    (ret > offsetof(struct fscrypt_nokey_name, sha256) &&
 	     ret != FSCRYPT_NOKEY_NAME_MAX)) {
@@ -489,7 +419,7 @@ int fscrypt_setup_filename(struct inode *dir, const struct qstr *iname,
 	return 0;
 
 errout:
-	kfree(fname->crypto_buf.name);
+	fscrypt_free_filename(fname);
 	return ret;
 }
 EXPORT_SYMBOL(fscrypt_setup_filename);

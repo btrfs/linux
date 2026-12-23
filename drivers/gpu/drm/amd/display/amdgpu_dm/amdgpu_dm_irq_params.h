@@ -36,9 +36,12 @@ struct dm_irq_params {
 	int active_planes;
 	bool allow_sr_entry;
 	struct mod_freesync_config freesync_config;
+	bool vblank_irq_desired;
+	bool vblank_irq_programmed;
 
 #ifdef CONFIG_DEBUG_FS
 	enum amdgpu_dm_pipe_crc_source crc_src;
+	int crc_poly_mode; /* enum crc_poly_mode from timing_generator.h */
 #ifdef CONFIG_DRM_AMD_SECURE_DISPLAY
 	struct crc_window_param window_param[MAX_CRC_WINDOW_NUM];
 	/* At least one CRC window is activated or not*/

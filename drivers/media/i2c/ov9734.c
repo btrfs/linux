@@ -681,6 +681,7 @@ static int ov9734_set_stream(struct v4l2_subdev *sd, int enable)
 }
 
 static int ov9734_set_format(struct v4l2_subdev *sd,
+			     const struct v4l2_subdev_client_info *ci,
 			     struct v4l2_subdev_state *sd_state,
 			     struct v4l2_subdev_format *fmt)
 {
@@ -898,7 +899,7 @@ static int ov9734_probe(struct i2c_client *client)
 		return ret;
 	}
 
-	ov9734 = devm_kzalloc(&client->dev, sizeof(*ov9734), GFP_KERNEL);
+	ov9734 = devm_kzalloc_obj(&client->dev, *ov9734);
 	if (!ov9734)
 		return -ENOMEM;
 
@@ -971,8 +972,8 @@ probe_error_v4l2_ctrl_handler_free:
 }
 
 static const struct acpi_device_id ov9734_acpi_ids[] = {
-	{ "OVTI9734", },
-	{}
+	{ .id = "OVTI9734" },
+	{ }
 };
 
 MODULE_DEVICE_TABLE(acpi, ov9734_acpi_ids);
@@ -989,6 +990,6 @@ static struct i2c_driver ov9734_i2c_driver = {
 module_i2c_driver(ov9734_i2c_driver);
 
 MODULE_AUTHOR("Qiu, Tianshu <tian.shu.qiu@intel.com>");
-MODULE_AUTHOR("Bingbu Cao <bingbu.cao@intel.com>");
+MODULE_AUTHOR("Bingbu Cao <bingbu.cao@amd.com>");
 MODULE_DESCRIPTION("OmniVision OV9734 sensor driver");
 MODULE_LICENSE("GPL v2");

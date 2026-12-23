@@ -491,7 +491,7 @@ struct ocs_hcu_dma_list *ocs_hcu_dma_list_alloc(struct ocs_hcu_dev *hcu_dev,
 {
 	struct ocs_hcu_dma_list *dma_list;
 
-	dma_list = kmalloc(sizeof(*dma_list), GFP_KERNEL);
+	dma_list = kmalloc_obj(*dma_list);
 	if (!dma_list)
 		return NULL;
 
@@ -754,10 +754,11 @@ int ocs_hcu_digest(struct ocs_hcu_dev *hcu_dev, enum ocs_hcu_algo algo,
 	writel(OCS_HCU_TERMINATE, hcu_dev->io_base + OCS_HCU_OPERATION);
 
 	rc = ocs_hcu_wait_and_disable_irq(hcu_dev);
-	if (rc)
-		return rc;
 
 	dma_unmap_single(dev, dma_handle, data_len, DMA_TO_DEVICE);
+
+	if (rc)
+		return rc;
 
 	return ocs_hcu_get_digest(hcu_dev, algo, dgst, dgst_len);
 }

@@ -2024,7 +2024,7 @@ static int stfsm_probe(struct platform_device *pdev)
 		return -EINVAL;
 	}
 
-	fsm = devm_kzalloc(&pdev->dev, sizeof(*fsm), GFP_KERNEL);
+	fsm = devm_kzalloc_obj(&pdev->dev, *fsm);
 	if (!fsm)
 		return -ENOMEM;
 
@@ -2124,7 +2124,7 @@ static DEFINE_SIMPLE_DEV_PM_OPS(stfsm_pm_ops, stfsmfsm_suspend, stfsmfsm_resume)
 
 static const struct of_device_id stfsm_match[] = {
 	{ .compatible = "st,spi-fsm", },
-	{},
+	{ }
 };
 MODULE_DEVICE_TABLE(of, stfsm_match);
 

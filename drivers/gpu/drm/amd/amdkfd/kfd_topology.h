@@ -62,6 +62,7 @@ struct kfd_node_properties {
 	uint32_t simd_arrays_per_engine;
 	uint32_t cu_per_simd_array;
 	uint32_t simd_per_cu;
+	uint32_t max_cu_per_engine;
 	uint32_t max_slots_scratch_cu;
 	uint32_t engine_id;
 	uint32_t gfx_target_version;
@@ -200,5 +201,11 @@ struct dmi_mem_device {
 struct kfd_topology_device *kfd_create_topology_device(
 		struct list_head *device_list);
 void kfd_release_topology_device_list(struct list_head *device_list);
+
+#if IS_ENABLED(CONFIG_HSA_AMD)
+void kfd_update_svm_support_properties(struct amdgpu_device *adev);
+#else
+static inline void kfd_update_svm_support_properties(struct amdgpu_device *adev) {}
+#endif
 
 #endif /* __KFD_TOPOLOGY_H__ */

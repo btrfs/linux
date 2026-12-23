@@ -105,7 +105,7 @@ void *nx842_crypto_alloc_ctx(struct nx842_driver *driver)
 {
 	struct nx842_crypto_ctx *ctx;
 
-	ctx = kzalloc(sizeof(*ctx), GFP_KERNEL);
+	ctx = kzalloc_obj(*ctx);
 	if (!ctx)
 		return ERR_PTR(-ENOMEM);
 
@@ -115,10 +115,7 @@ void *nx842_crypto_alloc_ctx(struct nx842_driver *driver)
 	ctx->sbounce = (u8 *)__get_free_pages(GFP_KERNEL, BOUNCE_BUFFER_ORDER);
 	ctx->dbounce = (u8 *)__get_free_pages(GFP_KERNEL, BOUNCE_BUFFER_ORDER);
 	if (!ctx->wmem || !ctx->sbounce || !ctx->dbounce) {
-		kfree(ctx->wmem);
-		free_page((unsigned long)ctx->sbounce);
-		free_page((unsigned long)ctx->dbounce);
-		kfree(ctx);
+		nx842_crypto_free_ctx(ctx);
 		return ERR_PTR(-ENOMEM);
 	}
 
@@ -131,8 +128,9 @@ void nx842_crypto_free_ctx(void *p)
 	struct nx842_crypto_ctx *ctx = p;
 
 	kfree(ctx->wmem);
-	free_page((unsigned long)ctx->sbounce);
-	free_page((unsigned long)ctx->dbounce);
+	free_pages((unsigned long)ctx->sbounce, BOUNCE_BUFFER_ORDER);
+	free_pages((unsigned long)ctx->dbounce, BOUNCE_BUFFER_ORDER);
+	kfree(ctx);
 }
 EXPORT_SYMBOL_GPL(nx842_crypto_free_ctx);
 
@@ -209,7 +207,7 @@ static int compress(struct nx842_crypto_ctx *ctx,
 	if (dlen < c->minimum) {
 nospc:
 		dst = ctx->dbounce;
-		dlen = min(p->oremain, BOUNCE_BUFFER_SIZE);
+		dlen = min(p->oremain - hdrsize, BOUNCE_BUFFER_SIZE);
 		dlen = round_down(dlen, c->multiple);
 		dskip = 0;
 		pr_debug("using comp dbounce buffer, len %x\n", dlen);
@@ -357,7 +355,8 @@ static int decompress(struct nx842_crypto_ctx *ctx,
 	if (!slen || !required_len)
 		return -EINVAL;
 
-	if (p->iremain <= 0 || padding + slen > p->iremain)
+	if (p->iremain <= 0 || padding > p->iremain ||
+	    slen > p->iremain - padding)
 		return -EOVERFLOW;
 
 	if (p->oremain <= 0 || required_len - ignore > p->oremain)
@@ -423,12 +422,17 @@ usesw:
 
 	slen -= spadding;
 
+	if (ignore > dlen)
+		return -EINVAL;
 	dlen -= ignore;
 	if (ignore)
 		pr_debug("ignoring last %x bytes\n", ignore);
 
-	if (dst == ctx->dbounce)
+	if (dst == ctx->dbounce) {
+		if (dlen > p->oremain)
+			return -ENOSPC;
 		memcpy(p->out, dst, dlen);
+	}
 
 	pr_debug("decompress slen %x padding %x dlen %x ignore %x\n",
 		 slen, padding, dlen, ignore);

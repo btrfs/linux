@@ -26,8 +26,8 @@
  * with memcg_data.
  *
  * Page flags used:
- * * PG_private identifies the first component page.
  * * PG_locked is used by page migration code.
+ * The first component page has zpdesc->zspage->first_zpdesc == zpdesc
  */
 struct zpdesc {
 	unsigned long flags;
@@ -106,11 +106,6 @@ static_assert(sizeof(struct zpdesc) <= sizeof(struct page));
 #define page_zpdesc(p)			(_Generic((p),			\
 	const struct page *:		(const struct zpdesc *)(p),	\
 	struct page *:			(struct zpdesc *)(p)))
-
-static inline void zpdesc_lock(struct zpdesc *zpdesc)
-{
-	folio_lock(zpdesc_folio(zpdesc));
-}
 
 static inline bool zpdesc_trylock(struct zpdesc *zpdesc)
 {

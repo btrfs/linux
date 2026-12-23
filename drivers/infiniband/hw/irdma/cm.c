@@ -234,7 +234,7 @@ static struct irdma_cm_event *irdma_create_event(struct irdma_cm_node *cm_node,
 	if (!cm_node->cm_id)
 		return NULL;
 
-	event = kzalloc(sizeof(*event), GFP_ATOMIC);
+	event = kzalloc_obj(*event, GFP_ATOMIC);
 
 	if (!event)
 		return NULL;
@@ -693,22 +693,35 @@ static int irdma_process_options(struct irdma_cm_node *cm_node, u8 *optionsloc,
 	u32 offset = 0;
 	union all_known_options *all_options;
 	char got_mss_option = 0;
+	u8 optlen;
 
 	while (offset < optionsize) {
 		all_options = (union all_known_options *)(optionsloc + offset);
-		switch (all_options->base.optionnum) {
-		case OPTION_NUM_EOL:
-			offset = optionsize;
+		if (all_options->base.optionnum == OPTION_NUM_EOL)
 			break;
-		case OPTION_NUM_NONE:
+
+		if (all_options->base.optionnum == OPTION_NUM_NONE) {
 			offset += 1;
 			continue;
+		}
+
+		/* Every other option has a length, which counts the kind and
+		 * length bytes as well and has to fit in what is left.
+		 */
+		if (optionsize - offset < 2)
+			return -EINVAL;
+
+		optlen = all_options->base.len;
+		if (optlen < 2 || optlen > optionsize - offset)
+			return -EINVAL;
+
+		switch (all_options->base.optionnum) {
 		case OPTION_NUM_MSS:
 			ibdev_dbg(&cm_node->iwdev->ibdev,
 				  "CM: MSS Length: %d Offset: %d Size: %d\n",
-				  all_options->mss.len, offset, optionsize);
+				  optlen, offset, optionsize);
 			got_mss_option = 1;
-			if (all_options->mss.len != 4)
+			if (optlen != 4)
 				return -EINVAL;
 			tmp = ntohs(all_options->mss.mss);
 			if ((cm_node->ipv4 &&
@@ -720,8 +733,14 @@ static int irdma_process_options(struct irdma_cm_node *cm_node, u8 *optionsloc,
 				cm_node->tcp_cntxt.mss = tmp;
 			break;
 		case OPTION_NUM_WINDOW_SCALE:
+			if (optlen != 3)
+				return -EINVAL;
+			/* A larger shift count is treated as the largest one,
+			 * as per RFC 7323.
+			 */
 			cm_node->tcp_cntxt.snd_wscale =
-				all_options->windowscale.shiftcount;
+				min_t(u8, all_options->windowscale.shiftcount,
+				      TCP_MAX_WSCALE);
 			break;
 		default:
 			ibdev_dbg(&cm_node->iwdev->ibdev,
@@ -729,7 +748,7 @@ static int irdma_process_options(struct irdma_cm_node *cm_node, u8 *optionsloc,
 				  all_options->base.optionnum);
 			break;
 		}
-		offset += all_options->base.len;
+		offset += optlen;
 	}
 	if (!got_mss_option && syn_pkt)
 		cm_node->tcp_cntxt.mss = IRDMA_CM_DEFAULT_MSS;
@@ -749,20 +768,23 @@ static int irdma_handle_tcp_options(struct irdma_cm_node *cm_node,
 				    int passive)
 {
 	u8 *optionsloc = (u8 *)&tcph[1];
-	int ret;
+	int ret = 0;
 
-	if (optionsize) {
+	if (optionsize < 0)
+		ret = -EINVAL;
+	else if (optionsize)
 		ret = irdma_process_options(cm_node, optionsloc, optionsize,
 					    (u32)tcph->syn);
-		if (ret) {
-			ibdev_dbg(&cm_node->iwdev->ibdev,
-				  "CM: Node %p, Sending Reset\n", cm_node);
-			if (passive)
-				irdma_passive_open_err(cm_node, true);
-			else
-				irdma_active_open_err(cm_node, true);
+	if (ret) {
+		/* The caller drops a bad SYN on a listening node itself */
+		if (cm_node->state == IRDMA_CM_STATE_LISTENING)
 			return ret;
-		}
+
+		if (passive)
+			irdma_passive_open_err(cm_node, true);
+		else
+			irdma_active_open_err(cm_node, true);
+		return ret;
 	}
 
 	cm_node->tcp_cntxt.snd_wnd = ntohs(tcph->window)
@@ -1090,6 +1112,12 @@ static int irdma_parse_mpa(struct irdma_cm_node *cm_node, u8 *buf, u32 *type,
 
 	switch (mpa_frame->rev) {
 	case IETF_MPA_V2:
+		/* The private data length of a v2 frame includes the RTR
+		 * message, which is not private data.
+		 */
+		if (priv_data_len < IETF_RTR_MSG_SIZE)
+			return -EINVAL;
+		priv_data_len -= IETF_RTR_MSG_SIZE;
 		mpa_hdr_len += IETF_RTR_MSG_SIZE;
 		ret = irdma_negotiate_mpa_v2_ird_ord(cm_node, buf);
 		if (ret)
@@ -1136,7 +1164,7 @@ int irdma_schedule_cm_timer(struct irdma_cm_node *cm_node,
 	u32 was_timer_set;
 	unsigned long flags;
 
-	new_send = kzalloc(sizeof(*new_send), GFP_ATOMIC);
+	new_send = kzalloc_obj(*new_send, GFP_ATOMIC);
 	if (!new_send) {
 		if (type != IRDMA_TIMER_TYPE_CLOSE)
 			irdma_free_sqbuf(vsi, sqbuf);
@@ -1487,7 +1515,8 @@ irdma_find_listener(struct irdma_cm_core *cm_core, u32 *dst_addr, bool ipv4,
 		if (!memcmp(listen_addr, ip_zero, sizeof(listen_addr)) ||
 		    (!memcmp(listen_addr, dst_addr, sizeof(listen_addr)) &&
 		     vlan_id == listen_node->vlan_id)) {
-			refcount_inc(&listen_node->refcnt);
+			if (!refcount_inc_not_zero(&listen_node->refcnt))
+				continue;
 			spin_unlock_irqrestore(&cm_core->listen_list_lock,
 					       flags);
 			trace_irdma_find_listener(listen_node);
@@ -1683,7 +1712,7 @@ static int irdma_add_mqh_6(struct irdma_device *iwdev,
 			ibdev_dbg(&iwdev->ibdev, "CM: IP=%pI6, vlan_id=%d, MAC=%pM\n",
 				  &ifp->addr, rdma_vlan_dev_vlan_id(ip_dev),
 				  ip_dev->dev_addr);
-			child_listen_node = kzalloc(sizeof(*child_listen_node), GFP_KERNEL);
+			child_listen_node = kzalloc_obj(*child_listen_node);
 			ibdev_dbg(&iwdev->ibdev, "CM: Allocating child listener %p\n",
 				  child_listen_node);
 			if (!child_listen_node) {
@@ -1771,7 +1800,7 @@ static int irdma_add_mqh_4(struct irdma_device *iwdev,
 				  "CM: Allocating child CM Listener forIP=%pI4, vlan_id=%d, MAC=%pM\n",
 				  &ifa->ifa_address, rdma_vlan_dev_vlan_id(ip_dev),
 				  ip_dev->dev_addr);
-			child_listen_node = kzalloc(sizeof(*child_listen_node), GFP_KERNEL);
+			child_listen_node = kzalloc_obj(*child_listen_node);
 			cm_parent_listen_node->cm_core->stats_listen_nodes_created++;
 			ibdev_dbg(&iwdev->ibdev, "CM: Allocating child listener %p\n",
 				  child_listen_node);
@@ -2241,11 +2270,12 @@ irdma_make_cm_node(struct irdma_cm_core *cm_core, struct irdma_device *iwdev,
 	int oldarpindex;
 	int arpindex;
 	struct net_device *netdev = iwdev->netdev;
+	int ret;
 
 	/* create an hte and cm_node for this instance */
-	cm_node = kzalloc(sizeof(*cm_node), GFP_ATOMIC);
+	cm_node = kzalloc_obj(*cm_node, GFP_ATOMIC);
 	if (!cm_node)
-		return NULL;
+		return ERR_PTR(-ENOMEM);
 
 	/* set our node specific transport info */
 	cm_node->ipv4 = cm_info->ipv4;
@@ -2348,8 +2378,10 @@ irdma_make_cm_node(struct irdma_cm_core *cm_core, struct irdma_device *iwdev,
 			arpindex = -EINVAL;
 	}
 
-	if (arpindex < 0)
+	if (arpindex < 0) {
+		ret = -EINVAL;
 		goto err;
+	}
 
 	ether_addr_copy(cm_node->rem_mac,
 			iwdev->rf->arp_table[arpindex].mac_addr);
@@ -2360,7 +2392,7 @@ irdma_make_cm_node(struct irdma_cm_core *cm_core, struct irdma_device *iwdev,
 err:
 	kfree(cm_node);
 
-	return NULL;
+	return ERR_PTR(ret);
 }
 
 static void irdma_destroy_connection(struct irdma_cm_node *cm_node)
@@ -2967,7 +2999,7 @@ irdma_make_listen_node(struct irdma_cm_core *cm_core,
 		/* create a CM listen node
 		 * 1/2 node to compare incoming traffic to
 		 */
-		listener = kzalloc(sizeof(*listener), GFP_KERNEL);
+		listener = kzalloc_obj(*listener);
 		if (!listener)
 			return NULL;
 		cm_core->stats_listen_nodes_created++;
@@ -3021,8 +3053,8 @@ static int irdma_create_cm_node(struct irdma_cm_core *cm_core,
 
 	/* create a CM connection node */
 	cm_node = irdma_make_cm_node(cm_core, iwdev, cm_info, NULL);
-	if (!cm_node)
-		return -ENOMEM;
+	if (IS_ERR(cm_node))
+		return PTR_ERR(cm_node);
 
 	/* set our node side to client (active) side */
 	cm_node->tcp_cntxt.client = 1;
@@ -3219,9 +3251,9 @@ void irdma_receive_ilq(struct irdma_sc_vsi *vsi, struct irdma_puda_buf *rbuf)
 		cm_info.cm_id = listener->cm_id;
 		cm_node = irdma_make_cm_node(cm_core, iwdev, &cm_info,
 					     listener);
-		if (!cm_node) {
+		if (IS_ERR(cm_node)) {
 			ibdev_dbg(&cm_core->iwdev->ibdev,
-				  "CM: allocate node failed\n");
+				  "CM: allocate node failed ret=%ld\n", PTR_ERR(cm_node));
 			refcount_dec(&listener->refcnt);
 			return;
 		}
@@ -3278,6 +3310,7 @@ int irdma_setup_cm_core(struct irdma_device *iwdev, u8 rdma_ver)
 	spin_lock_init(&cm_core->ht_lock);
 	spin_lock_init(&cm_core->listen_list_lock);
 	spin_lock_init(&cm_core->apbvt_lock);
+	mutex_init(&cm_core->apbvt_add_mutex);
 	switch (rdma_ver) {
 	case IRDMA_GEN_1:
 		cm_core->form_cm_frame = irdma_form_uda_cm_frame;
@@ -3444,7 +3477,7 @@ void irdma_cm_disconn(struct irdma_qp *iwqp)
 	struct disconn_work *work;
 	unsigned long flags;
 
-	work = kzalloc(sizeof(*work), GFP_ATOMIC);
+	work = kzalloc_obj(*work, GFP_ATOMIC);
 	if (!work)
 		return;
 
@@ -3710,7 +3743,7 @@ int irdma_accept(struct iw_cm_id *cm_id, struct iw_cm_conn_param *conn_param)
 	iwpd = iwqp->iwpd;
 	tagged_offset = (uintptr_t)iwqp->ietf_mem.va;
 	ibmr = irdma_reg_phys_mr(&iwpd->ibpd, iwqp->ietf_mem.pa, buf_len,
-				 IB_ACCESS_LOCAL_WRITE, &tagged_offset);
+				 IB_ACCESS_LOCAL_WRITE, &tagged_offset, false);
 	if (IS_ERR(ibmr)) {
 		ret = -ENOMEM;
 		goto error;
@@ -4239,21 +4272,21 @@ static void irdma_cm_event_handler(struct work_struct *work)
 		irdma_cm_event_reset(event);
 		break;
 	case IRDMA_CM_EVENT_CONNECTED:
-		if (!event->cm_node->cm_id ||
-		    event->cm_node->state != IRDMA_CM_STATE_OFFLOADED)
+		if (!cm_node->cm_id ||
+		    cm_node->state != IRDMA_CM_STATE_OFFLOADED)
 			break;
 		irdma_cm_event_connected(event);
 		break;
 	case IRDMA_CM_EVENT_MPA_REJECT:
-		if (!event->cm_node->cm_id ||
+		if (!cm_node->cm_id ||
 		    cm_node->state == IRDMA_CM_STATE_OFFLOADED)
 			break;
 		irdma_send_cm_event(cm_node, cm_node->cm_id,
 				    IW_CM_EVENT_CONNECT_REPLY, -ECONNREFUSED);
 		break;
 	case IRDMA_CM_EVENT_ABORTED:
-		if (!event->cm_node->cm_id ||
-		    event->cm_node->state == IRDMA_CM_STATE_OFFLOADED)
+		if (!cm_node->cm_id ||
+		    cm_node->state == IRDMA_CM_STATE_OFFLOADED)
 			break;
 		irdma_event_connect_error(event);
 		break;
@@ -4263,7 +4296,7 @@ static void irdma_cm_event_handler(struct work_struct *work)
 		break;
 	}
 
-	irdma_rem_ref_cm_node(event->cm_node);
+	irdma_rem_ref_cm_node(cm_node);
 	kfree(event);
 }
 

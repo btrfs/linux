@@ -340,7 +340,7 @@ void snd_opl3_note_on(void *p, int note, int vel, struct snd_midi_channel *chan)
 	}
 
  __extra_prg:
-	patch = snd_opl3_find_patch(opl3, prg, bank, 0);
+	patch = snd_opl3_find_patch(opl3, prg, bank);
 	if (!patch)
 		return;
 
@@ -383,6 +383,9 @@ void snd_opl3_note_on(void *p, int note, int vel, struct snd_midi_channel *chan)
 		voice_offset = voice - MAX_OPL2_VOICES;
 		connect_mask = (OPL3_RIGHT_4OP_0 << voice_offset) & 0x38;
 	}
+
+	if (instr_4op && voice_offset >= 3)
+		return;
 
 	/* kill voice on channel */
 	vp = &opl3->voices[voice];
@@ -630,6 +633,21 @@ static void snd_opl3_kill_voice(struct snd_opl3 *opl3, int voice)
 	debug_alloc(opl3, "note off", voice);
 #endif
 
+}
+
+void snd_opl3_clear_voices(struct snd_opl3 *opl3)
+{
+	int i;
+
+	guard(spinlock_irqsave)(&opl3->voice_lock);
+	/* A 4-op primary clears its higher-numbered partner's state. */
+	for (i = MAX_OPL3_VOICES - 1; i >= 0; i--) {
+		if (opl3->voices[i].state > 0)
+			snd_opl3_kill_voice(opl3, i);
+		opl3->voices[i].chan = NULL;
+		opl3->voices[i].note_off_check = 0;
+		opl3->voices[i].state = SNDRV_OPL3_ST_OFF;
+	}
 }
 
 /*

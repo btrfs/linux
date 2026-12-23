@@ -19,6 +19,7 @@
  * @WWAN_PORT_FASTBOOT: Fastboot protocol control
  * @WWAN_PORT_ADB: ADB protocol control
  * @WWAN_PORT_MIPC: MTK MIPC diagnostic interface
+ * @WWAN_PORT_NMEA: embedded GNSS receiver with NMEA output
  *
  * @WWAN_PORT_MAX: Highest supported port types
  * @WWAN_PORT_UNKNOWN: Special value to indicate an unknown port type
@@ -34,6 +35,7 @@ enum wwan_port_type {
 	WWAN_PORT_FASTBOOT,
 	WWAN_PORT_ADB,
 	WWAN_PORT_MIPC,
+	WWAN_PORT_NMEA,
 
 	/* Add new port types above this line */
 
@@ -55,6 +57,14 @@ struct wwan_port;
  * @tx_blocking: Optional blocking routine that sends WWAN port protocol data
  *               to the device.
  * @tx_poll: Optional routine that sets additional TX poll flags.
+ * @dtr_rts: Optional routine that updates the modem control lines to match
+ *           @mdmbits, the TIOCM_* output bits (DTR, RTS, OUT1, OUT2, LOOP)
+ *           currently set for the port. Called when the port is first opened
+ *           and ->start() has succeeded, on last close if HUPCL is set, when
+ *           the port is removed while still open, and when TIOCMSET, TIOCMBIS
+ *           or TIOCMBIC changes DTR or RTS. Only called for WWAN_PORT_AT ports,
+ *           as only the AT (DUN) port carries the modem's virtual RS-232
+ *           control signals.
  *
  * The wwan_port_ops structure contains a list of low-level operations
  * that control a WWAN port device. All functions are mandatory unless specified.
@@ -68,6 +78,7 @@ struct wwan_port_ops {
 	int (*tx_blocking)(struct wwan_port *port, struct sk_buff *skb);
 	__poll_t (*tx_poll)(struct wwan_port *port, struct file *filp,
 			    poll_table *wait);
+	void (*dtr_rts)(struct wwan_port *port, unsigned int mdmbits);
 };
 
 /** struct wwan_port_caps - The WWAN port capbilities
@@ -104,6 +115,53 @@ struct wwan_port *wwan_create_port(struct device *parent,
 				   const struct wwan_port_ops *ops,
 				   struct wwan_port_caps *caps,
 				   void *drvdata);
+
+/**
+ * wwan_alloc_port - Allocate a new WWAN port
+ * @parent: Device to use as parent and shared by all WWAN ports
+ * @type: WWAN port type
+ * @ops: WWAN port operations
+ * @caps: WWAN port capabilities
+ * @drvdata: Pointer to caller driver data
+ *
+ * Allocate a new WWAN port and attach it to the right virtual WWAN device,
+ * based on the parent pointer. The port is not exposed to user until it is
+ * registered with wwan_register_port().
+ *
+ * drvdata will be placed in the WWAN port device driver data and can be
+ * retrieved with wwan_port_get_drvdata().
+ *
+ * This function must be balanced with a call to wwan_release_port(), or to
+ * wwan_remove_port() once the port is registered.
+ *
+ * Returns: a valid pointer to wwan_port on success or PTR_ERR on failure
+ */
+struct wwan_port *wwan_alloc_port(struct device *parent,
+				  enum wwan_port_type type,
+				  const struct wwan_port_ops *ops,
+				  struct wwan_port_caps *caps,
+				  void *drvdata);
+
+/**
+ * wwan_register_port - Register a WWAN port
+ * @port: WWAN port allocated with wwan_alloc_port()
+ *
+ * Register the port and expose it to user as a character device, or as a
+ * GNSS device for NMEA ports.
+ *
+ * On failure, the port must be released with wwan_release_port().
+ *
+ * Returns: 0 on success or a negative error code on failure
+ */
+int wwan_register_port(struct wwan_port *port);
+
+/**
+ * wwan_release_port - Release a WWAN port
+ * @port: WWAN port allocated with wwan_alloc_port()
+ *
+ * Release a port that is not registered.
+ */
+void wwan_release_port(struct wwan_port *port);
 
 /**
  * wwan_remove_port - Remove a WWAN port

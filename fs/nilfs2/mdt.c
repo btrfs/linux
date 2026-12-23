@@ -148,9 +148,7 @@ nilfs_mdt_submit_block(struct inode *inode, unsigned long blkoff, blk_opf_t opf,
 	}
 	map_bh(bh, inode->i_sb, (sector_t)blknum);
 
-	bh->b_end_io = end_buffer_read_sync;
-	get_bh(bh);
-	submit_bh(opf, bh);
+	bh_submit(bh, opf, bh_end_read);
 	ret = 0;
 
 	trace_nilfs2_mdt_submit_block(inode, inode->i_ino, blkoff,
@@ -203,7 +201,7 @@ static int nilfs_mdt_read_block(struct inode *inode, unsigned long block,
 	err = -EIO;
 	if (!buffer_uptodate(first_bh)) {
 		nilfs_err(inode->i_sb,
-			  "I/O error reading meta-data file (ino=%lu, block-offset=%lu)",
+			  "I/O error reading meta-data file (ino=%llu, block-offset=%lu)",
 			  inode->i_ino, block);
 		goto failed_bh;
 	}
@@ -393,49 +391,31 @@ int nilfs_mdt_fetch_dirty(struct inode *inode)
 	return test_bit(NILFS_I_DIRTY, &ii->i_state);
 }
 
-static int nilfs_mdt_write_folio(struct folio *folio,
+static int nilfs_mdt_writeback(struct address_space *mapping,
 		struct writeback_control *wbc)
 {
-	struct inode *inode = folio->mapping->host;
-	struct super_block *sb;
+	struct inode *inode = mapping->host;
 	int err = 0;
-
-	if (inode && sb_rdonly(inode->i_sb)) {
-		/*
-		 * It means that filesystem was remounted in read-only
-		 * mode because of error or metadata corruption. But we
-		 * have dirty folios that try to be flushed in background.
-		 * So, here we simply discard this dirty folio.
-		 */
-		nilfs_clear_folio_dirty(folio);
-		folio_unlock(folio);
-		return -EROFS;
-	}
-
-	folio_redirty_for_writepage(wbc, folio);
-	folio_unlock(folio);
 
 	if (!inode)
 		return 0;
 
-	sb = inode->i_sb;
+	if (sb_rdonly_any(inode->i_sb)) {
+		/*
+		 * It means that filesystem was remounted in read-only
+		 * mode because of error or metadata corruption. But we
+		 * have dirty folios that try to be flushed in background.
+		 * So, here we simply discard these dirty folios.
+		 */
+		nilfs_clear_dirty_pages(mapping, false);
+		return -EROFS;
+	}
 
-	if (wbc->sync_mode == WB_SYNC_ALL)
-		err = nilfs_construct_segment(sb);
+	if (wbc->sync_mode == WB_SYNC_ALL &&
+		mapping_tagged(mapping, PAGECACHE_TAG_DIRTY))
+		err = nilfs_construct_segment(inode->i_sb);
 
 	return err;
-}
-
-static int nilfs_mdt_writeback(struct address_space *mapping,
-		struct writeback_control *wbc)
-{
-	struct folio *folio = NULL;
-	int error;
-
-	while ((folio = writeback_iter(mapping, wbc, folio, &error)))
-		error = nilfs_mdt_write_folio(folio, wbc);
-
-	return error;
 }
 
 static const struct address_space_operations def_mdt_aops = {
@@ -622,16 +602,43 @@ nilfs_mdt_get_frozen_buffer(struct inode *inode, struct buffer_head *bh)
 	return bh_frozen;
 }
 
-static void nilfs_release_frozen_buffers(struct nilfs_shadow_map *shadow)
+static void nilfs_release_frozen_buffers(struct inode *inode,
+					struct nilfs_shadow_map *shadow)
 {
 	struct list_head *head = &shadow->frozen_buffers;
-	struct buffer_head *bh;
+	unsigned int blkbits = inode->i_blkbits;
 
 	while (!list_empty(head)) {
-		bh = list_first_entry(head, struct buffer_head,
-				      b_assoc_buffers);
-		list_del_init(&bh->b_assoc_buffers);
-		brelse(bh); /* drop ref-count to make it releasable */
+		struct buffer_head *bh_frozen, *bh;
+		struct folio *folio;
+		unsigned int n;
+
+		bh_frozen = list_first_entry(head, struct buffer_head,
+					b_assoc_buffers);
+
+		/*
+		 * Clear the nilfs_redirected flag from the primary buffer head
+		 * corresponding to bh_frozen to ensure that the flag does not
+		 * remain on the non-shadow DAT blocks when a GC operation
+		 * terminates due to an error.
+		 */
+		folio = filemap_lock_folio(inode->i_mapping,
+					bh_frozen->b_folio->index);
+		if (!IS_ERR(folio)) {
+			bh = folio_buffers(folio);
+			if (bh) {
+				n = offset_in_folio(bh_frozen->b_folio,
+						bh_frozen->b_data) >> blkbits;
+				bh = get_nth_bh(bh, n);
+				clear_buffer_nilfs_redirected(bh);
+				brelse(bh);
+			}
+			folio_unlock(folio);
+			folio_put(folio);
+		}
+
+		list_del_init(&bh_frozen->b_assoc_buffers);
+		brelse(bh_frozen); /* drop ref-count to make it releasable */
 	}
 }
 
@@ -650,10 +657,10 @@ void nilfs_mdt_restore_from_shadow_map(struct inode *inode)
 	if (mi->mi_palloc_cache)
 		nilfs_palloc_clear_cache(inode);
 
-	nilfs_clear_dirty_pages(inode->i_mapping);
+	nilfs_clear_dirty_pages(inode->i_mapping, true);
 	nilfs_copy_back_pages(inode->i_mapping, shadow->inode->i_mapping);
 
-	nilfs_clear_dirty_pages(ii->i_assoc_inode->i_mapping);
+	nilfs_clear_dirty_pages(ii->i_assoc_inode->i_mapping, true);
 	nilfs_copy_back_pages(ii->i_assoc_inode->i_mapping,
 			      NILFS_I(shadow->inode)->i_assoc_inode->i_mapping);
 
@@ -673,7 +680,7 @@ void nilfs_mdt_clear_shadow_map(struct inode *inode)
 	struct inode *shadow_btnc_inode = NILFS_I(shadow->inode)->i_assoc_inode;
 
 	down_write(&mi->mi_sem);
-	nilfs_release_frozen_buffers(shadow);
+	nilfs_release_frozen_buffers(inode, shadow);
 	truncate_inode_pages(shadow->inode->i_mapping, 0);
 	truncate_inode_pages(shadow_btnc_inode->i_mapping, 0);
 	up_write(&mi->mi_sem);

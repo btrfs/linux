@@ -651,17 +651,18 @@ static int live_emit_pte_full_ring(void *arg)
 	len = emit_pte(rq, &it, obj->pat_index, false, 0, CHUNK_SZ);
 	if (!len) {
 		err = -EINVAL;
-		goto out_rq;
+		goto out_timer;
 	}
 	if (len < 0) {
 		err = len;
-		goto out_rq;
+		goto out_timer;
 	}
 
-out_rq:
-	i915_request_add(rq); /* GEM_BUG_ON(rq->reserved_space > ring->space)? */
+out_timer:
 	timer_delete_sync(&st.timer);
 	timer_destroy_on_stack(&st.timer);
+out_rq:
+	i915_request_add(rq); /* GEM_BUG_ON(rq->reserved_space > ring->space)? */
 out_unpin:
 	intel_context_unpin(ce);
 out_put:
@@ -689,7 +690,7 @@ static int threaded_migrate(struct intel_migrate *migrate,
 	unsigned int i;
 	int err = 0;
 
-	thread = kcalloc(n_cpus, sizeof(*thread), GFP_KERNEL);
+	thread = kzalloc_objs(*thread, n_cpus);
 	if (!thread)
 		return 0;
 
@@ -710,7 +711,14 @@ static int threaded_migrate(struct intel_migrate *migrate,
 		thread[i].tsk = tsk;
 	}
 
-	msleep(10 * n_cpus); /* start all threads before we kthread_stop() */
+	/*
+	 * Start all threads before we kthread_stop().
+	 * In CHV / BXT+VTD environments, where VMA pinning is committed
+	 * asynchronously, empirically determined 100ms delay is needed
+	 * to avoid stopping threads that may still wait for completion of
+	 * intel_ggtt_bind_vma and fail with -ERESTARTSYS when interrupted.
+	 */
+	msleep((intel_vm_no_concurrent_access_wa(migrate->context->vm->i915) ? 100 : 10) * n_cpus);
 
 	for (i = 0; i < n_cpus; ++i) {
 		struct task_struct *tsk = thread[i].tsk;

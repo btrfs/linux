@@ -8,17 +8,17 @@
 #include <linux/delay.h>
 #include <linux/err.h>
 #include <linux/gpio/consumer.h>
-#include <linux/mod_devicetable.h>
 #include <linux/module.h>
 #include <linux/platform_device.h>
 #include <linux/property.h>
+#include <linux/stringify.h>
 #include <linux/watchdog.h>
 
 static bool nowayout = WATCHDOG_NOWAYOUT;
 module_param(nowayout, bool, 0);
 MODULE_PARM_DESC(nowayout,
 		"Watchdog cannot be stopped once started (default="
-				__MODULE_STRING(WATCHDOG_NOWAYOUT) ")");
+				__stringify(WATCHDOG_NOWAYOUT) ")");
 
 #define SOFT_TIMEOUT_MIN	1
 #define SOFT_TIMEOUT_DEF	60
@@ -30,6 +30,7 @@ enum {
 
 struct gpio_wdt_priv {
 	struct gpio_desc	*gpiod;
+	struct gpio_desc	*reset_from_wdt;
 	bool			state;
 	bool			always_running;
 	unsigned int		hw_algo;
@@ -78,6 +79,20 @@ static int gpio_wdt_start(struct watchdog_device *wdd)
 	return gpio_wdt_ping(wdd);
 }
 
+/* Take over a running watchdog without changing the GPIO level */
+static int gpio_wdt_adopt(struct gpio_wdt_priv *priv)
+{
+	int level = gpiod_get_value_cansleep(priv->gpiod);
+
+	if (level < 0)
+		return level;
+
+	priv->state = level;
+	set_bit(WDOG_HW_RUNNING, &priv->wdd.status);
+
+	return gpiod_direction_output(priv->gpiod, priv->state);
+}
+
 static int gpio_wdt_stop(struct watchdog_device *wdd)
 {
 	struct gpio_wdt_priv *priv = watchdog_get_drvdata(wdd);
@@ -111,20 +126,26 @@ static int gpio_wdt_probe(struct platform_device *pdev)
 	enum gpiod_flags gflags;
 	unsigned int hw_margin;
 	const char *algo;
+	bool adopt = false;
 	int ret;
 
-	priv = devm_kzalloc(dev, sizeof(*priv), GFP_KERNEL);
+	priv = devm_kzalloc_obj(dev, *priv);
 	if (!priv)
 		return -ENOMEM;
 
 	platform_set_drvdata(pdev, priv);
+
+	priv->always_running = device_property_read_bool(dev, "always-running");
 
 	ret = device_property_read_string(dev, "hw_algo", &algo);
 	if (ret)
 		return ret;
 	if (!strcmp(algo, "toggle")) {
 		priv->hw_algo = HW_ALGO_TOGGLE;
-		gflags = GPIOD_IN;
+		/* Switching the GPIO to input could cause an edge */
+		adopt = priv->always_running &&
+			device_property_present(dev, "hw-min-interval-ms");
+		gflags = adopt ? GPIOD_ASIS : GPIOD_IN;
 	} else if (!strcmp(algo, "level")) {
 		priv->hw_algo = HW_ALGO_LEVEL;
 		gflags = GPIOD_OUT_LOW;
@@ -136,14 +157,36 @@ static int gpio_wdt_probe(struct platform_device *pdev)
 	if (IS_ERR(priv->gpiod))
 		return PTR_ERR(priv->gpiod);
 
+	priv->reset_from_wdt = devm_gpiod_get_optional(dev, "reset-from-wdt", GPIOD_IN);
+	if (IS_ERR(priv->reset_from_wdt))
+		return dev_err_probe(dev, PTR_ERR(priv->reset_from_wdt),
+				     "failed to get reset-from-wdt-gpios.");
+
+	if (priv->reset_from_wdt) {
+		int val = gpiod_get_value_cansleep(priv->reset_from_wdt);
+
+		if (val < 0)
+			return val;
+
+		priv->wdd.bootstatus = val ? WDIOF_CARDRESET : 0;
+	}
+
 	ret = device_property_read_u32(dev, "hw_margin_ms", &hw_margin);
 	if (ret)
 		return ret;
-	/* Disallow values lower than 2 and higher than 65535 ms */
-	if (hw_margin < 2 || hw_margin > 65535)
+	/* The core feeds the watchdog at half the hardware margin. */
+	if (hw_margin < 2)
 		return -EINVAL;
 
-	priv->always_running = device_property_read_bool(dev, "always-running");
+	if (device_property_present(dev, "hw-min-interval-ms")) {
+		ret = device_property_read_u32(dev, "hw-min-interval-ms",
+					       &priv->wdd.min_hw_heartbeat_ms);
+		if (ret)
+			return ret;
+		if (!priv->wdd.min_hw_heartbeat_ms ||
+		    priv->wdd.min_hw_heartbeat_ms >= hw_margin)
+			return -EINVAL;
+	}
 
 	watchdog_set_drvdata(&priv->wdd, priv);
 
@@ -159,8 +202,13 @@ static int gpio_wdt_probe(struct platform_device *pdev)
 
 	watchdog_stop_on_reboot(&priv->wdd);
 
-	if (priv->always_running)
+	if (adopt) {
+		ret = gpio_wdt_adopt(priv);
+		if (ret)
+			return ret;
+	} else if (priv->always_running) {
 		gpio_wdt_start(&priv->wdd);
+	}
 
 	return devm_watchdog_register_device(dev, &priv->wdd);
 }
@@ -192,3 +240,4 @@ module_platform_driver(gpio_wdt_driver);
 MODULE_AUTHOR("Alexander Shiyan <shc_work@mail.ru>");
 MODULE_DESCRIPTION("GPIO Watchdog");
 MODULE_LICENSE("GPL");
+MODULE_ALIAS("platform:gpio-wdt");

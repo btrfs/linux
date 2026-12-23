@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: GPL-2.0-only
 /*
  * Driver for Marvell NETA network card for Armada XP and Armada 370 SoCs.
  *
@@ -5,10 +6,6 @@
  *
  * Rami Rosen <rosenr@marvell.com>
  * Thomas Petazzoni <thomas.petazzoni@free-electrons.com>
- *
- * This file is licensed under the terms of the GNU General Public
- * License version 2. This program is licensed "as is" without any
- * warranty of any kind, whether express or implied.
  */
 
 #include <linux/clk.h>
@@ -118,6 +115,7 @@
 #define      MVNETA_HSGMII_SERDES_PROTO		 0x1107
 #define MVNETA_TYPE_PRIO                         0x24bc
 #define      MVNETA_FORCE_UNI                    BIT(21)
+#define MVETH_TXQ_FIXED_PRIO_REG                 0x24dc
 #define MVNETA_TXQ_CMD_1                         0x24e4
 #define MVNETA_TXQ_CMD                           0x2448
 #define      MVNETA_TXQ_DISABLE_SHIFT            8
@@ -196,6 +194,7 @@
 #define      MVNETA_RXQ_ENABLE_MASK              0x000000ff
 #define MVETH_TXQ_TOKEN_COUNT_REG(q)             (0x2700 + ((q) << 4))
 #define MVETH_TXQ_TOKEN_CFG_REG(q)               (0x2704 + ((q) << 4))
+#define MVETH_TXQ_WRR_ARB_REG(q)                 (0x2708 + ((q) << 4))
 #define MVNETA_GMAC_CTRL_0                       0x2c00
 #define      MVNETA_GMAC_MAX_RX_SIZE_SHIFT       2
 #define      MVNETA_GMAC_MAX_RX_SIZE_MASK        0x7ffc
@@ -253,6 +252,8 @@
 #define MVNETA_TXQ_CMD1_REG			 0x3e00
 #define      MVNETA_TXQ_CMD1_BW_LIM_SEL_V1	 BIT(3)
 #define      MVNETA_TXQ_CMD1_BW_LIM_EN		 BIT(0)
+#define MVNETA_TXQ_FIXED_PRIO_REG		 0x3e04
+#define      MVNETA_TXQ_FIXED_PRIO_ALL		 0xff
 #define MVNETA_REFILL_NUM_CLK_REG		 0x3e08
 #define      MVNETA_REFILL_MAX_NUM_CLK		 0x0000ffff
 #define MVNETA_TX_MTU                            0x3e0c
@@ -264,6 +265,8 @@
 #define      MVNETA_TXQ_BUCKET_REFILL_VALUE_MAX	 0x0007ffff
 #define MVNETA_TXQ_TOKEN_SIZE_REG(q)             (0x3e40 + ((q) << 2))
 #define      MVNETA_TXQ_TOKEN_SIZE_MAX           0x7fffffff
+#define MVNETA_TXQ_WRR_ARB_REG(q)		 (0x3e80 + ((q) << 2))
+#define      MVNETA_TXQ_WRR_WEIGHT_MASK		 0xff
 
 /* The values of the bucket refill base period and refill period are taken from
  * the reference manual, and adds up to a base resolution of 10Kbps. This allows
@@ -518,6 +521,8 @@ struct mvneta_port {
 	 */
 	spinlock_t lock;
 	bool is_stopped;
+	/* An mqprio offload keeps the TX queues in fixed priority */
+	bool txq_fixed_prio;
 
 	u32 cause_rx_tx;
 	struct napi_struct napi;
@@ -682,6 +687,9 @@ struct mvneta_tx_queue {
 	int txq_get_index;
 
 	u32 done_pkts_coal;
+
+	/* Bucket refill of the mqprio rate limit, 0 when not limited */
+	u32 bucket_refill;
 
 	/* Virtual address of the TX DMA descriptors array */
 	struct mvneta_tx_desc *descs;
@@ -1629,6 +1637,39 @@ static void mvneta_txq_max_tx_size_set(struct mvneta_port *pp, int max_tx_size)
 	}
 }
 
+static void mvneta_txq_wrr_weight(struct mvneta_port *pp, u32 reg, u32 weight)
+{
+	u32 val = mvreg_read(pp, reg);
+
+	val &= ~MVNETA_TXQ_WRR_WEIGHT_MASK;
+	mvreg_write(pp, reg, val | weight);
+}
+
+/* With the default fixed priority, a busy queue starves the others.
+ * The Armada 370 and XP manuals list separate registers for the
+ * version 1 arbiter, which runs without a shaper, so set both.
+ */
+static void mvneta_txq_wrr_set(struct mvneta_port *pp, int max_tx_size)
+{
+	/* In units of 256 bytes, must exceed the largest packet */
+	u32 weight = max_tx_size / 256 + 1;
+	int queue;
+
+	for (queue = 0; queue < txq_number; queue++) {
+		mvneta_txq_wrr_weight(pp, MVNETA_TXQ_WRR_ARB_REG(queue), weight);
+		mvneta_txq_wrr_weight(pp, MVETH_TXQ_WRR_ARB_REG(queue), weight);
+	}
+}
+
+/* Only the traffic classes of an mqprio offload keep the fixed priority */
+static void mvneta_txq_fixed_prio_set(struct mvneta_port *pp)
+{
+	u32 val = pp->txq_fixed_prio ? MVNETA_TXQ_FIXED_PRIO_ALL : 0;
+
+	mvreg_write(pp, MVNETA_TXQ_FIXED_PRIO_REG, val);
+	mvreg_write(pp, MVETH_TXQ_FIXED_PRIO_REG, val);
+}
+
 /* Set unicast address */
 static void mvneta_set_ucast_addr(struct mvneta_port *pp, u8 last_nibble,
 				  int queue)
@@ -2340,7 +2381,7 @@ mvneta_swbm_rx_frame(struct mvneta_port *pp,
 
 	/* Prefetch header */
 	prefetch(data);
-	xdp_buff_clear_frags_flag(xdp);
+	xdp_reinit_buff(xdp);
 	xdp_prepare_buff(xdp, data, pp->rx_offset_correction + MVNETA_MH_SIZE,
 			 data_len, true);
 }
@@ -2403,7 +2444,7 @@ mvneta_swbm_build_skb(struct mvneta_port *pp, struct page_pool *pool,
 	if (unlikely(xdp_buff_has_frags(xdp)))
 		num_frags = sinfo->nr_frags;
 
-	skb = build_skb(xdp->data_hard_start, PAGE_SIZE);
+	skb = napi_build_skb(xdp->data_hard_start, PAGE_SIZE);
 	if (!skb)
 		return ERR_PTR(-ENOMEM);
 
@@ -3554,7 +3595,7 @@ static int mvneta_txq_sw_init(struct mvneta_port *pp,
 
 	txq->last_desc = txq->size - 1;
 
-	txq->buf = kmalloc_array(txq->size, sizeof(*txq->buf), GFP_KERNEL);
+	txq->buf = kmalloc_objs(*txq->buf, txq->size);
 	if (!txq->buf)
 		return -ENOMEM;
 
@@ -3752,6 +3793,8 @@ static int mvneta_config_interface(struct mvneta_port *pp,
 	return ret;
 }
 
+static void mvneta_restore_per_queue_rate_limit(struct mvneta_port *pp);
+
 static void mvneta_start_dev(struct mvneta_port *pp)
 {
 	int cpu;
@@ -3760,6 +3803,9 @@ static void mvneta_start_dev(struct mvneta_port *pp)
 
 	mvneta_max_rx_size_set(pp, pp->pkt_size);
 	mvneta_txq_max_tx_size_set(pp, pp->pkt_size);
+	mvneta_txq_wrr_set(pp, pp->pkt_size);
+	mvneta_txq_fixed_prio_set(pp);
+	mvneta_restore_per_queue_rate_limit(pp);
 
 	/* start the Rx/Tx activity */
 	mvneta_port_enable(pp);
@@ -3814,8 +3860,6 @@ static void mvneta_stop_dev(struct mvneta_port *pp)
 	} else {
 		napi_disable(&pp->napi);
 	}
-
-	netif_carrier_off(pp->dev);
 
 	mvneta_port_down(pp);
 	netif_tx_stop_all_queues(pp->dev);
@@ -5012,17 +5056,9 @@ static u32 mvneta_ethtool_get_rxfh_indir_size(struct net_device *dev)
 	return MVNETA_RSS_LU_TABLE_SIZE;
 }
 
-static int mvneta_ethtool_get_rxnfc(struct net_device *dev,
-				    struct ethtool_rxnfc *info,
-				    u32 *rules __always_unused)
+static u32 mvneta_ethtool_get_rx_ring_count(struct net_device *dev)
 {
-	switch (info->cmd) {
-	case ETHTOOL_GRXRINGS:
-		info->data =  rxq_number;
-		return 0;
-	default:
-		return -EOPNOTSUPP;
-	}
+	return rxq_number;
 }
 
 static int  mvneta_config_rss(struct mvneta_port *pp)
@@ -5212,16 +5248,24 @@ static int mvneta_enable_per_queue_rate_limit(struct mvneta_port *pp)
 static void mvneta_disable_per_queue_rate_limit(struct mvneta_port *pp)
 {
 	u32 val = mvreg_read(pp, MVNETA_TXQ_CMD1_REG);
+	int queue;
 
 	val |= (MVNETA_TXQ_CMD1_BW_LIM_SEL_V1 | MVNETA_TXQ_CMD1_BW_LIM_EN);
 	mvreg_write(pp, MVNETA_TXQ_CMD1_REG, val);
+
+	/* The token buckets still limit the queues, refill them at full rate */
+	val = (1 << MVNETA_TXQ_BUCKET_REFILL_PERIOD_SHIFT) |
+	      MVNETA_TXQ_BUCKET_REFILL_VALUE_MAX;
+	for (queue = 0; queue < txq_number; queue++) {
+		pp->txqs[queue].bucket_refill = 0;
+		mvreg_write(pp, MVNETA_TXQ_BUCKET_REFILL_REG(queue), val);
+	}
 }
 
-static int mvneta_setup_queue_rates(struct mvneta_port *pp, int queue,
-				    u64 min_rate, u64 max_rate)
+/* Convert a rate limit to the token bucket refill of a TX queue */
+static int mvneta_txq_refill_val(u64 min_rate, u64 max_rate, u32 *val)
 {
 	u32 refill_val, rem;
-	u32 val = 0;
 
 	/* Convert to from Bps to bps */
 	max_rate *= 8;
@@ -5236,78 +5280,100 @@ static int mvneta_setup_queue_rates(struct mvneta_port *pp, int queue,
 	    refill_val > MVNETA_TXQ_BUCKET_REFILL_VALUE_MAX)
 		return -EINVAL;
 
-	val = refill_val;
-	val |= (MVNETA_TXQ_BUCKET_REFILL_PERIOD <<
-		MVNETA_TXQ_BUCKET_REFILL_PERIOD_SHIFT);
-
-	mvreg_write(pp, MVNETA_TXQ_BUCKET_REFILL_REG(queue), val);
+	*val = refill_val | (MVNETA_TXQ_BUCKET_REFILL_PERIOD <<
+			     MVNETA_TXQ_BUCKET_REFILL_PERIOD_SHIFT);
 
 	return 0;
+}
+
+/* The TX queue setup overwrites the rate limits, program them again */
+static void mvneta_restore_per_queue_rate_limit(struct mvneta_port *pp)
+{
+	int queue;
+
+	for (queue = 0; queue < txq_number; queue++) {
+		if (pp->txqs[queue].bucket_refill)
+			break;
+	}
+
+	if (queue == txq_number || mvneta_enable_per_queue_rate_limit(pp))
+		return;
+
+	for (; queue < txq_number; queue++) {
+		if (pp->txqs[queue].bucket_refill)
+			mvreg_write(pp, MVNETA_TXQ_BUCKET_REFILL_REG(queue),
+				    pp->txqs[queue].bucket_refill);
+	}
 }
 
 static int mvneta_setup_mqprio(struct net_device *dev,
 			       struct tc_mqprio_qopt_offload *mqprio)
 {
+	bool shaper = mqprio->shaper == TC_MQPRIO_SHAPER_BW_RATE;
 	struct mvneta_port *pp = netdev_priv(dev);
-	int rxq, txq, tc, ret;
+	u32 refill[TC_QOPT_MAX_QUEUE];
+	int queue, last, tc, ret;
 	u8 num_tc;
-
-	if (mqprio->qopt.hw != TC_MQPRIO_HW_OFFLOAD_TCS)
-		return 0;
 
 	num_tc = mqprio->qopt.num_tc;
 
-	if (num_tc > rxq_number)
-		return -EINVAL;
-
-	mvneta_clear_rx_prio_map(pp);
+	/* On removal the qdisc passes an all-zero qopt, with hw 0 */
+	if (num_tc && mqprio->qopt.hw != TC_MQPRIO_HW_OFFLOAD_TCS)
+		return 0;
 
 	if (!num_tc) {
+		mvneta_clear_rx_prio_map(pp);
 		mvneta_disable_per_queue_rate_limit(pp);
 		netdev_reset_tc(dev);
 		return 0;
 	}
 
-	netdev_set_num_tc(dev, mqprio->qopt.num_tc);
+	/* Check everything first, a rejected setup must not change anything */
+	if (num_tc > rxq_number || (shaper && num_tc > txq_number))
+		return -EINVAL;
 
-	for (tc = 0; tc < mqprio->qopt.num_tc; tc++) {
+	for (tc = 0; tc < num_tc; tc++) {
+		if (!mqprio->qopt.count[tc])
+			continue;
+
+		last = mqprio->qopt.offset[tc] + mqprio->qopt.count[tc];
+		if (last > rxq_number || last > txq_number)
+			return -EINVAL;
+
+		if (!shaper)
+			continue;
+
+		ret = mvneta_txq_refill_val(mqprio->min_rate[tc],
+					    mqprio->max_rate[tc], &refill[tc]);
+		if (ret)
+			return ret;
+	}
+
+	/* This can only fail before it writes to the hardware */
+	if (shaper) {
+		ret = mvneta_enable_per_queue_rate_limit(pp);
+		if (ret)
+			return ret;
+	} else {
+		mvneta_disable_per_queue_rate_limit(pp);
+	}
+
+	mvneta_clear_rx_prio_map(pp);
+	netdev_set_num_tc(dev, num_tc);
+
+	for (tc = 0; tc < num_tc; tc++) {
 		netdev_set_tc_queue(dev, tc, mqprio->qopt.count[tc],
 				    mqprio->qopt.offset[tc]);
 
-		for (rxq = mqprio->qopt.offset[tc];
-		     rxq < mqprio->qopt.count[tc] + mqprio->qopt.offset[tc];
-		     rxq++) {
-			if (rxq >= rxq_number)
-				return -EINVAL;
+		last = mqprio->qopt.offset[tc] + mqprio->qopt.count[tc];
+		for (queue = mqprio->qopt.offset[tc]; queue < last; queue++) {
+			mvneta_map_vlan_prio_to_rxq(pp, tc, queue);
+			if (!shaper)
+				continue;
 
-			mvneta_map_vlan_prio_to_rxq(pp, tc, rxq);
-		}
-	}
-
-	if (mqprio->shaper != TC_MQPRIO_SHAPER_BW_RATE) {
-		mvneta_disable_per_queue_rate_limit(pp);
-		return 0;
-	}
-
-	if (mqprio->qopt.num_tc > txq_number)
-		return -EINVAL;
-
-	ret = mvneta_enable_per_queue_rate_limit(pp);
-	if (ret)
-		return ret;
-
-	for (tc = 0; tc < mqprio->qopt.num_tc; tc++) {
-		for (txq = mqprio->qopt.offset[tc];
-		     txq < mqprio->qopt.count[tc] + mqprio->qopt.offset[tc];
-		     txq++) {
-			if (txq >= txq_number)
-				return -EINVAL;
-
-			ret = mvneta_setup_queue_rates(pp, txq,
-						       mqprio->min_rate[tc],
-						       mqprio->max_rate[tc]);
-			if (ret)
-				return ret;
+			pp->txqs[queue].bucket_refill = refill[tc];
+			mvreg_write(pp, MVNETA_TXQ_BUCKET_REFILL_REG(queue),
+				    refill[tc]);
 		}
 	}
 
@@ -5317,9 +5383,20 @@ static int mvneta_setup_mqprio(struct net_device *dev,
 static int mvneta_setup_tc(struct net_device *dev, enum tc_setup_type type,
 			   void *type_data)
 {
+	struct mvneta_port *pp = netdev_priv(dev);
+	struct tc_mqprio_qopt_offload *mqprio;
+	int ret;
+
 	switch (type) {
 	case TC_SETUP_QDISC_MQPRIO:
-		return mvneta_setup_mqprio(dev, type_data);
+		mqprio = type_data;
+		ret = mvneta_setup_mqprio(dev, mqprio);
+		if (ret)
+			return ret;
+
+		pp->txq_fixed_prio = mqprio->qopt.num_tc;
+		mvneta_txq_fixed_prio_set(pp);
+		return 0;
 	default:
 		return -EOPNOTSUPP;
 	}
@@ -5356,7 +5433,7 @@ static const struct ethtool_ops mvneta_eth_tool_ops = {
 	.get_ethtool_stats = mvneta_ethtool_get_stats,
 	.get_sset_count	= mvneta_ethtool_get_sset_count,
 	.get_rxfh_indir_size = mvneta_ethtool_get_rxfh_indir_size,
-	.get_rxnfc	= mvneta_ethtool_get_rxnfc,
+	.get_rx_ring_count = mvneta_ethtool_get_rx_ring_count,
 	.get_rxfh	= mvneta_ethtool_get_rxfh,
 	.set_rxfh	= mvneta_ethtool_set_rxfh,
 	.get_link_ksettings = mvneta_ethtool_get_link_ksettings,
@@ -5379,7 +5456,7 @@ static int mvneta_init(struct device *dev, struct mvneta_port *pp)
 	/* Set port default values */
 	mvneta_defaults_set(pp);
 
-	pp->txqs = devm_kcalloc(dev, txq_number, sizeof(*pp->txqs), GFP_KERNEL);
+	pp->txqs = devm_kzalloc_objs(dev, *pp->txqs, txq_number);
 	if (!pp->txqs)
 		return -ENOMEM;
 
@@ -5391,7 +5468,7 @@ static int mvneta_init(struct device *dev, struct mvneta_port *pp)
 		txq->done_pkts_coal = MVNETA_TXDONE_COAL_PKTS;
 	}
 
-	pp->rxqs = devm_kcalloc(dev, rxq_number, sizeof(*pp->rxqs), GFP_KERNEL);
+	pp->rxqs = devm_kzalloc_objs(dev, *pp->rxqs, rxq_number);
 	if (!pp->rxqs)
 		return -ENOMEM;
 
@@ -5403,10 +5480,8 @@ static int mvneta_init(struct device *dev, struct mvneta_port *pp)
 		rxq->pkts_coal = MVNETA_RX_COAL_PKTS;
 		rxq->time_coal = MVNETA_RX_COAL_USEC;
 		rxq->buf_virt_addr
-			= devm_kmalloc_array(pp->dev->dev.parent,
-					     rxq->size,
-					     sizeof(*rxq->buf_virt_addr),
-					     GFP_KERNEL);
+			= devm_kmalloc_objs(pp->dev->dev.parent,
+					    *rxq->buf_virt_addr, rxq->size);
 		if (!rxq->buf_virt_addr)
 			return -ENOMEM;
 	}
@@ -5628,6 +5703,8 @@ static int mvneta_probe(struct platform_device *pdev)
 	}
 
 	err = of_get_ethdev_address(dn, dev);
+	if (err == -EPROBE_DEFER)
+		goto err_free_stats;
 	if (!err) {
 		mac_from = "device tree";
 	} else {
@@ -5682,6 +5759,24 @@ static int mvneta_probe(struct platform_device *pdev)
 			if (err < 0) {
 				dev_info(&pdev->dev,
 					 "use SW buffer management\n");
+				mvneta_bm_put(pp->bm_priv);
+				pp->bm_priv = NULL;
+			} else if (!device_link_add(&pdev->dev,
+						    &pp->bm_priv->pdev->dev,
+						    DL_FLAG_AUTOREMOVE_CONSUMER)) {
+				/*
+				 * Link guarantees BM resumes before mvneta.
+				 * Without it, BM may not be ready when
+				 * mvneta_bm_port_init() runs on resume,
+				 * causing stale buffer addresses and a crash.
+				 * Fall back to SW management to be safe.
+				 */
+				dev_warn(&pdev->dev,
+					 "failed to link to BM, use SW buffer management\n");
+				mvneta_bm_pool_destroy(pp->bm_priv,
+						       pp->pool_long, 1 << pp->id);
+				mvneta_bm_pool_destroy(pp->bm_priv,
+						       pp->pool_short, 1 << pp->id);
 				mvneta_bm_put(pp->bm_priv);
 				pp->bm_priv = NULL;
 			}
@@ -5763,6 +5858,7 @@ err_netdev:
 				       1 << pp->id);
 		mvneta_bm_put(pp->bm_priv);
 	}
+err_free_stats:
 	free_percpu(pp->stats);
 err_free_ports:
 	free_percpu(pp->ports);
@@ -5904,6 +6000,9 @@ static int mvneta_resume(struct device *device)
 	mvneta_start_dev(pp);
 	rtnl_unlock();
 	mvneta_set_rx_mode(dev);
+
+	if (!pp->neta_armada3700)
+		on_each_cpu(mvneta_percpu_enable, pp, true);
 
 	return 0;
 }

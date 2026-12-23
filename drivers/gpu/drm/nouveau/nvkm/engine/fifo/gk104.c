@@ -64,8 +64,10 @@ void
 gk104_chan_bind_inst(struct nvkm_chan *chan)
 {
 	struct nvkm_device *device = chan->cgrp->runl->fifo->engine.subdev.device;
+	const u32 aperture = nvkm_memory_aperture(chan->inst->memory);
 
-	nvkm_wr32(device, 0x800000 + (chan->id * 8), 0x80000000 | chan->inst->addr >> 12);
+	nvkm_wr32(device, 0x800000 + (chan->id * 8),
+		  0x80000000 | (aperture << 28) | (chan->inst->addr >> 12));
 }
 
 void
@@ -83,9 +85,10 @@ gk104_chan_ramfc_write(struct nvkm_chan *chan, u64 offset, u64 length, u32 devm,
 {
 	const u64 userd = nvkm_memory_addr(chan->userd.mem) + chan->userd.base;
 	const u32 limit2 = ilog2(length / 8);
+	const u32 target = nvkm_memory_aperture(chan->userd.mem);
 
 	nvkm_kmap(chan->inst);
-	nvkm_wo32(chan->inst, 0x08, lower_32_bits(userd));
+	nvkm_wo32(chan->inst, 0x08, lower_32_bits(userd) | target);
 	nvkm_wo32(chan->inst, 0x0c, upper_32_bits(userd));
 	nvkm_wo32(chan->inst, 0x10, 0x0000face);
 	nvkm_wo32(chan->inst, 0x30, 0xfffff902);
@@ -179,6 +182,19 @@ gk104_ectx_ctor(struct nvkm_engn *engn, struct nvkm_vctx *vctx)
 {
 	struct gf100_vmm_map_v0 args = { .priv = 1 };
 	int ret;
+
+	/* The video falcons access their context with non-privileged
+	 * requests, and fault with PRIV_VIOLATION on a privileged mapping.
+	 */
+	switch (engn->engine->subdev.type) {
+	case NVKM_ENGINE_MSVLD:
+	case NVKM_ENGINE_MSPDEC:
+	case NVKM_ENGINE_MSPPP:
+		args.priv = 0;
+		break;
+	default:
+		break;
+	}
 
 	ret = nvkm_vmm_get(vctx->vmm, 12, vctx->inst->size, &vctx->vma);
 	if (ret)
@@ -434,13 +450,9 @@ gk104_runl_commit(struct nvkm_runl *runl, struct nvkm_memory *memory, u32 start,
 	u64 addr = nvkm_memory_addr(memory) + start;
 	int target;
 
-	switch (nvkm_memory_target(memory)) {
-	case NVKM_MEM_TARGET_VRAM: target = 0; break;
-	case NVKM_MEM_TARGET_NCOH: target = 3; break;
-	default:
-		WARN_ON(1);
+	target = nvkm_memory_target_aperture(nvkm_memory_target(memory));
+	if (WARN_ON_ONCE(target < 0))
 		return;
-	}
 
 	spin_lock_irq(&fifo->lock);
 	nvkm_wr32(device, 0x002270, (target << 28) | (addr >> 12));

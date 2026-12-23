@@ -579,9 +579,9 @@ static int aw_dev_cfg_get_reg_valid_prof(struct aw_device *aw_dev,
 		return -EPERM;
 	}
 
-	prof_info->prof_desc = devm_kcalloc(aw_dev->dev,
-					prof_info->count, sizeof(struct aw_prof_desc),
-					GFP_KERNEL);
+	prof_info->prof_desc = devm_kzalloc_objs(aw_dev->dev,
+						 struct aw_prof_desc,
+						 prof_info->count);
 	if (!prof_info->prof_desc)
 		return -ENOMEM;
 
@@ -630,9 +630,9 @@ static int aw_dev_cfg_get_multiple_valid_prof(struct aw_device *aw_dev,
 		return -EPERM;
 	}
 
-	prof_info->prof_desc = devm_kcalloc(aw_dev->dev,
-					prof_info->count, sizeof(struct aw_prof_desc),
-					GFP_KERNEL);
+	prof_info->prof_desc = devm_kzalloc_objs(aw_dev->dev,
+						 struct aw_prof_desc,
+						 prof_info->count);
 	if (!prof_info->prof_desc)
 		return -ENOMEM;
 
@@ -665,8 +665,7 @@ static int aw_dev_load_cfg_by_hdr(struct aw_device *aw_dev,
 {
 	int ret;
 
-	struct aw_all_prof_info *all_prof_info __free(kfree) = kzalloc(sizeof(*all_prof_info),
-								       GFP_KERNEL);
+	struct aw_all_prof_info *all_prof_info __free(kfree) = kzalloc_obj(*all_prof_info);
 	if (!all_prof_info)
 		return -ENOMEM;
 
@@ -966,9 +965,9 @@ static int aw_dev_load_cfg_by_hdr_v1(struct aw_device *aw_dev,
 		return ret;
 	}
 
-	prof_info->prof_desc = devm_kcalloc(aw_dev->dev,
-					prof_info->count, sizeof(struct aw_prof_desc),
-					GFP_KERNEL);
+	prof_info->prof_desc = devm_kzalloc_objs(aw_dev->dev,
+						 struct aw_prof_desc,
+						 prof_info->count);
 	if (!prof_info->prof_desc)
 		return -ENOMEM;
 
@@ -989,8 +988,17 @@ static int aw_dev_load_cfg_by_hdr_v1(struct aw_device *aw_dev,
 
 int aw88395_dev_cfg_load(struct aw_device *aw_dev, struct aw_container *aw_cfg)
 {
+	struct aw_prof_info *prof_info = &aw_dev->prof_info;
 	struct aw_cfg_hdr *cfg_hdr;
 	int ret;
+
+	/* Drop the result of an earlier load, the parsers start from zero */
+	devm_kfree(aw_dev->dev, prof_info->prof_desc);
+	prof_info->prof_desc = NULL;
+	if (prof_info->prof_name_list != profile_name)
+		devm_kfree(aw_dev->dev, prof_info->prof_name_list);
+	prof_info->prof_name_list = NULL;
+	prof_info->count = 0;
 
 	cfg_hdr = (struct aw_cfg_hdr *)aw_cfg->data;
 

@@ -1688,12 +1688,12 @@ static int fman_config(struct fman *fman)
 
 	base_addr = fman->dts_params.base_addr;
 
-	fman->state = kzalloc(sizeof(*fman->state), GFP_KERNEL);
+	fman->state = kzalloc_obj(*fman->state);
 	if (!fman->state)
 		goto err_fm_state;
 
 	/* Allocate the FM driver's parameters structure */
-	fman->cfg = kzalloc(sizeof(*fman->cfg), GFP_KERNEL);
+	fman->cfg = kzalloc_obj(*fman->cfg);
 	if (!fman->cfg)
 		goto err_fm_drv;
 
@@ -1995,8 +1995,10 @@ static int fman_init(struct fman *fman)
 
 	/* Init KeyGen */
 	fman->keygen = keygen_init(fman->kg_regs);
-	if (!fman->keygen)
+	if (!fman->keygen) {
+		free_init_resources(fman);
 		return -EINVAL;
+	}
 
 	err = enable(fman, cfg);
 	if (err != 0)
@@ -2491,7 +2493,12 @@ EXPORT_SYMBOL(fman_get_rx_extra_headroom);
  */
 struct fman *fman_bind(struct device *fm_dev)
 {
-	return (struct fman *)(dev_get_drvdata(get_device(fm_dev)));
+	struct fman *fman = dev_get_drvdata(get_device(fm_dev));
+
+	if (!fman)
+		put_device(fm_dev);
+
+	return fman;
 }
 EXPORT_SYMBOL(fman_bind);
 
@@ -2697,7 +2704,7 @@ static struct fman *read_dts_node(struct platform_device *of_dev)
 	struct clk *clk;
 	u32 clk_rate;
 
-	fman = kzalloc(sizeof(*fman), GFP_KERNEL);
+	fman = kzalloc_obj(*fman);
 	if (!fman)
 		return ERR_PTR(-ENOMEM);
 
@@ -2732,6 +2739,7 @@ static struct fman *read_dts_node(struct platform_device *of_dev)
 	}
 
 	clk_rate = clk_get_rate(clk);
+	clk_put(clk);
 	if (!clk_rate) {
 		err = -EINVAL;
 		dev_err(&of_dev->dev, "%s: Failed to determine FM%d clock rate\n",

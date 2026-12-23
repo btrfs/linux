@@ -50,7 +50,7 @@ static int erdma_enum_and_get_netdev(struct erdma_dev *dev)
 	struct net_device *netdev;
 	int ret = -EPROBE_DEFER;
 
-	/* Already binded to a net_device, so we skip. */
+	/* Already bound to a net_device, so we skip. */
 	if (dev->netdev)
 		return 0;
 
@@ -261,7 +261,6 @@ static int erdma_probe_dev(struct pci_dev *pdev)
 
 	pci_set_drvdata(pdev, dev);
 	dev->pdev = pdev;
-	dev->attrs.numa_node = dev_to_node(&pdev->dev);
 
 	bars = pci_select_bars(pdev, IORESOURCE_MEM);
 	err = pci_request_selected_regions(pdev, bars, DRV_MODULE_NAME);
@@ -296,21 +295,21 @@ static int erdma_probe_dev(struct pci_dev *pdev)
 	if (err)
 		goto err_uninit_device;
 
-	err = erdma_comm_irq_init(dev);
-	if (err)
-		goto err_free_vectors;
-
 	err = erdma_aeq_init(dev);
 	if (err)
-		goto err_uninit_comm_irq;
+		goto err_free_vectors;
 
 	err = erdma_cmdq_init(dev);
 	if (err)
 		goto err_uninit_aeq;
 
-	err = erdma_wait_hw_init_done(dev);
+	err = erdma_comm_irq_init(dev);
 	if (err)
 		goto err_uninit_cmdq;
+
+	err = erdma_wait_hw_init_done(dev);
+	if (err)
+		goto err_uninit_comm_irq;
 
 	err = erdma_ceqs_init(dev);
 	if (err)
@@ -323,14 +322,14 @@ static int erdma_probe_dev(struct pci_dev *pdev)
 err_reset_hw:
 	erdma_hw_reset(dev);
 
+err_uninit_comm_irq:
+	erdma_comm_irq_uninit(dev);
+
 err_uninit_cmdq:
 	erdma_cmdq_destroy(dev);
 
 err_uninit_aeq:
 	erdma_eq_destroy(dev, &dev->aeq);
-
-err_uninit_comm_irq:
-	erdma_comm_irq_uninit(dev);
 
 err_free_vectors:
 	pci_free_irq_vectors(dev->pdev);
@@ -359,9 +358,9 @@ static void erdma_remove_dev(struct pci_dev *pdev)
 
 	erdma_ceqs_uninit(dev);
 	erdma_hw_reset(dev);
+	erdma_comm_irq_uninit(dev);
 	erdma_cmdq_destroy(dev);
 	erdma_eq_destroy(dev, &dev->aeq);
-	erdma_comm_irq_uninit(dev);
 	pci_free_irq_vectors(dev->pdev);
 	erdma_device_uninit(dev);
 
@@ -573,8 +572,8 @@ static int erdma_ib_device_add(struct pci_dev *pdev)
 	INIT_LIST_HEAD(&dev->cep_list);
 
 	spin_lock_init(&dev->lock);
-	xa_init_flags(&dev->qp_xa, XA_FLAGS_ALLOC1);
-	xa_init_flags(&dev->cq_xa, XA_FLAGS_ALLOC1);
+	xa_init_flags(&dev->qp_xa, XA_FLAGS_ALLOC1 | XA_FLAGS_LOCK_IRQ);
+	xa_init_flags(&dev->cq_xa, XA_FLAGS_ALLOC1 | XA_FLAGS_LOCK_IRQ);
 	dev->next_alloc_cqn = 1;
 	dev->next_alloc_qpn = 1;
 

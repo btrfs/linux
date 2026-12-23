@@ -127,7 +127,7 @@ int snd_dmaengine_pcm_refine_runtime_hwparams(
  *  channel for platforms which do not use devicetree. The filter parameter
  *  will be the DAI's DMA data.
  * @dma_dev: If set, request DMA channel on this device rather than the DAI
- *  device.
+ *  device. Only the channels listed in @chan_names are requested then.
  * @chan_names: If set, these custom DMA channel names will be requested at
  *  registration time.
  * @pcm_hardware: snd_pcm_hardware struct to be used for the PCM.
@@ -175,12 +175,6 @@ int snd_dmaengine_pcm_prepare_slave_config(struct snd_pcm_substream *substream,
 struct dmaengine_pcm {
 	struct dma_chan *chan[SNDRV_PCM_STREAM_LAST + 1];
 	const struct snd_dmaengine_pcm_config *config;
-	struct snd_soc_component component;
 	unsigned int flags;
 };
-
-static inline struct dmaengine_pcm *soc_component_to_pcm(struct snd_soc_component *p)
-{
-	return container_of(p, struct dmaengine_pcm, component);
-}
 #endif

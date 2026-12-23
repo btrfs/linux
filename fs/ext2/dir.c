@@ -24,6 +24,7 @@
 
 #include "ext2.h"
 #include <linux/buffer_head.h>
+#include <linux/filelock.h>
 #include <linux/pagemap.h>
 #include <linux/swap.h>
 #include <linux/iversion.h>
@@ -111,9 +112,11 @@ static bool ext2_check_folio(struct folio *folio, int quiet, char *kaddr)
 		limit = offset_in_folio(folio, dir->i_size);
 		if (limit & (chunk_size - 1))
 			goto Ebadsize;
-		if (!limit)
+		if (!limit && folio_pos(folio))
 			goto out;
 	}
+	if (!limit)
+		goto bad_dot;
 	for (offs = 0; offs <= limit - EXT2_DIR_REC_LEN(1); offs += rec_len) {
 		p = (ext2_dirent *)(kaddr + offs);
 		rec_len = ext2_rec_len_from_disk(p->rec_len);
@@ -131,6 +134,24 @@ static bool ext2_check_folio(struct folio *folio, int quiet, char *kaddr)
 	}
 	if (offs != limit)
 		goto Eend;
+	if (!folio_pos(folio)) {
+		unsigned int dot_len, dotdot_len;
+
+		p = (ext2_dirent *)kaddr;
+		dot_len = ext2_rec_len_from_disk(p->rec_len);
+		if (p->name_len != 1 || p->name[0] != '.' ||
+		    le32_to_cpu(p->inode) != dir->i_ino ||
+		    dot_len > chunk_size - EXT2_DIR_REC_LEN(2))
+			goto bad_dot;
+
+		p = (ext2_dirent *)(kaddr + dot_len);
+		dotdot_len = ext2_rec_len_from_disk(p->rec_len);
+		if (p->name_len != 2 || p->name[0] != '.' || p->name[1] != '.' ||
+		    !le32_to_cpu(p->inode) ||
+		    dotdot_len < EXT2_DIR_REC_LEN(2) ||
+		    dotdot_len > chunk_size - dot_len)
+			goto bad_dot;
+	}
 out:
 	folio_set_checked(folio);
 	return true;
@@ -140,7 +161,7 @@ out:
 Ebadsize:
 	if (!quiet)
 		ext2_error(sb, __func__,
-			"size of directory #%lu is not a multiple "
+			"size of directory #%llu is not a multiple "
 			"of chunk size", dir->i_ino);
 	goto fail;
 Eshort:
@@ -159,7 +180,7 @@ Einumber:
 	error = "inode out of bounds";
 bad_entry:
 	if (!quiet)
-		ext2_error(sb, __func__, "bad entry in directory #%lu: : %s - "
+		ext2_error(sb, __func__, "bad entry in directory #%llu: : %s - "
 			"offset=%llu, inode=%lu, rec_len=%d, name_len=%d",
 			dir->i_ino, error, folio_pos(folio) + offs,
 			(unsigned long) le32_to_cpu(p->inode),
@@ -169,11 +190,17 @@ Eend:
 	if (!quiet) {
 		p = (ext2_dirent *)(kaddr + offs);
 		ext2_error(sb, "ext2_check_folio",
-			"entry in directory #%lu spans the page boundary"
+			"entry in directory #%llu spans the page boundary"
 			"offset=%llu, inode=%lu",
 			dir->i_ino, folio_pos(folio) + offs,
 			(unsigned long) le32_to_cpu(p->inode));
 	}
+	goto fail;
+bad_dot:
+	if (!quiet)
+		ext2_error(sb, __func__,
+			   "directory #%llu has invalid '.' or '..' entry",
+			   dir->i_ino);
 fail:
 	return false;
 }
@@ -266,8 +293,10 @@ ext2_readdir(struct file *file, struct dir_context *ctx)
 	bool need_revalidate = !inode_eq_iversion(inode, *(u64 *)file->private_data);
 	bool has_filetype;
 
-	if (pos > inode->i_size - EXT2_DIR_REC_LEN(1))
+	if (pos > inode->i_size - EXT2_DIR_REC_LEN(1)) {
+		ctx->eof = true;
 		return 0;
+	}
 
 	has_filetype =
 		EXT2_HAS_INCOMPAT_FEATURE(sb, EXT2_FEATURE_INCOMPAT_FILETYPE);
@@ -280,7 +309,7 @@ ext2_readdir(struct file *file, struct dir_context *ctx)
 
 		if (IS_ERR(kaddr)) {
 			ext2_error(sb, __func__,
-				   "bad page in #%lu",
+				   "bad page in #%llu",
 				   inode->i_ino);
 			ctx->pos += PAGE_SIZE - offset;
 			return PTR_ERR(kaddr);
@@ -319,6 +348,7 @@ ext2_readdir(struct file *file, struct dir_context *ctx)
 		}
 		folio_release_kmap(folio, kaddr);
 	}
+	ctx->eof = true;
 	return 0;
 }
 
@@ -382,7 +412,7 @@ struct ext2_dir_entry_2 *ext2_find_entry (struct inode *dir,
 		/* next folio is past the blocks we've got */
 		if (unlikely(n > (dir->i_blocks >> (PAGE_SHIFT - 9)))) {
 			ext2_error(dir->i_sb, __func__,
-				"dir %lu size %lld exceeds block count %llu",
+				"dir %llu size %lld exceeds block count %llu",
 				dir->i_ino, dir->i_size,
 				(unsigned long long)dir->i_blocks);
 			goto out;
@@ -440,6 +470,9 @@ static int ext2_prepare_chunk(struct folio *folio, loff_t pos, unsigned len)
 static int ext2_handle_dirsync(struct inode *dir)
 {
 	int err;
+
+	if (!IS_DIRSYNC(dir))
+		return 0;
 
 	err = filemap_write_and_wait(dir->i_mapping);
 	if (!err)
@@ -724,6 +757,7 @@ static loff_t ext2_dir_llseek(struct file *file, loff_t offset, int whence)
 }
 
 const struct file_operations ext2_dir_operations = {
+	.fop_flags	= FOP_DIR_EOF,
 	.open		= ext2_dir_open,
 	.release	= ext2_dir_release,
 	.llseek		= ext2_dir_llseek,
@@ -733,5 +767,6 @@ const struct file_operations ext2_dir_operations = {
 #ifdef CONFIG_COMPAT
 	.compat_ioctl	= ext2_compat_ioctl,
 #endif
-	.fsync		= ext2_fsync,
+	.fsync		= simple_fsync,
+	.setlease	= generic_setlease,
 };

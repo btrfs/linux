@@ -4,7 +4,7 @@
 
 #include <uapi/asm/setup.h>
 
-#define COMMAND_LINE_SIZE 2048
+#define COMMAND_LINE_SIZE CONFIG_COMMAND_LINE_SIZE
 
 #include <linux/linkage.h>
 #include <asm/page_types.h>
@@ -42,7 +42,6 @@ static inline void vsmp_init(void) { }
 
 struct pt_regs;
 
-void setup_bios_corruption_check(void);
 void early_platform_quirks(void);
 
 extern unsigned long saved_video_mode;
@@ -68,8 +67,6 @@ extern void x86_ce4100_early_setup(void);
 #else
 static inline void x86_ce4100_early_setup(void) { }
 #endif
-
-#include <linux/kexec_handover.h>
 
 #ifndef _SETUP
 

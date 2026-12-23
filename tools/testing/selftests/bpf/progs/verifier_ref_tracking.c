@@ -263,7 +263,7 @@ l0_%=:	r0 = 0;						\
 
 SEC("lsm.s/bpf")
 __description("reference tracking: release user key reference without check")
-__failure __msg("Possibly NULL pointer passed to trusted arg0")
+__failure __msg("Possibly NULL pointer passed to trusted R1")
 __naked void user_key_reference_without_check(void)
 {
 	asm volatile ("					\
@@ -282,7 +282,7 @@ __naked void user_key_reference_without_check(void)
 
 SEC("lsm.s/bpf")
 __description("reference tracking: release system key reference without check")
-__failure __msg("Possibly NULL pointer passed to trusted arg0")
+__failure __msg("Possibly NULL pointer passed to trusted R1")
 __naked void system_key_reference_without_check(void)
 {
 	asm volatile ("					\
@@ -300,7 +300,7 @@ __naked void system_key_reference_without_check(void)
 
 SEC("lsm.s/bpf")
 __description("reference tracking: release with NULL key pointer")
-__failure __msg("Possibly NULL pointer passed to trusted arg0")
+__failure __msg("Possibly NULL pointer passed to trusted R1")
 __naked void release_with_null_key_pointer(void)
 {
 	asm volatile ("					\
@@ -344,7 +344,7 @@ __naked void potential_reference_to_system_key(void)
 
 SEC("tc")
 __description("reference tracking: release reference without check")
-__failure __msg("type=sock_or_null expected=sock")
+__failure __msg("Possibly NULL pointer passed to trusted R1")
 __naked void tracking_release_reference_without_check(void)
 {
 	asm volatile (
@@ -363,7 +363,7 @@ __naked void tracking_release_reference_without_check(void)
 
 SEC("tc")
 __description("reference tracking: release reference to sock_common without check")
-__failure __msg("type=sock_common_or_null expected=sock")
+__failure __msg("Possibly NULL pointer passed to trusted R1")
 __naked void to_sock_common_without_check(void)
 {
 	asm volatile (
@@ -446,9 +446,10 @@ __naked void reference_tracking_release_reference_twice(void)
 	r6 = r0;					\
 	if r0 == 0 goto l0_%=;				\
 	call %[bpf_sk_release];				\
-l0_%=:	r1 = r6;					\
+l0_%=:	if r6 == 0 goto l1_%=;				\
+	r1 = r6;					\
 	call %[bpf_sk_release];				\
-	exit;						\
+l1_%=:	exit;						\
 "	:
 	: __imm(bpf_sk_lookup_tcp),
 	  __imm(bpf_sk_release),
@@ -585,8 +586,10 @@ __naked void reference_in_subprog_and_outside(void)
 "	r1 = r0;	/* unchecked reference */	\
 	r6 = r0;					\
 	call reference_in_subprog_and_outside__1;	\
+	if r6 == 0 goto l0_%=;				\
 	r1 = r6;					\
 	call %[bpf_sk_release];				\
+l0_%=:	r0 = 0;						\
 	exit;						\
 "	:
 	: __imm(bpf_sk_lookup_tcp),
@@ -1288,7 +1291,7 @@ l1_%=:	r1 = r6;					\
 
 SEC("tc")
 __description("reference tracking: bpf_sk_release(listen_sk)")
-__failure __msg("R1 must be referenced when passed to release function")
+__failure __msg("release function bpf_sk_release expects referenced PTR_TO_BTF_ID passed to R1")
 __naked void bpf_sk_release_listen_sk(void)
 {
 	asm volatile (

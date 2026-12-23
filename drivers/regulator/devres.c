@@ -7,6 +7,7 @@
 
 #include <linux/kernel.h>
 #include <linux/err.h>
+#include <linux/gpio/consumer.h>
 #include <linux/regmap.h>
 #include <linux/regulator/consumer.h>
 #include <linux/regulator/driver.h>
@@ -20,7 +21,7 @@ static void devm_regulator_release(struct device *dev, void *res)
 }
 
 static struct regulator *_devm_regulator_get(struct device *dev, const char *id,
-					     int get_type)
+					     enum regulator_get_type get_type)
 {
 	struct regulator **ptr, *regulator;
 
@@ -78,7 +79,7 @@ static void regulator_action_disable(void *d)
 }
 
 static int _devm_regulator_get_enable(struct device *dev, const char *id,
-				      int get_type)
+				      enum regulator_get_type get_type)
 {
 	struct regulator *r;
 	int ret;
@@ -407,12 +408,11 @@ int devm_regulator_bulk_get_enable(struct device *dev, int num_consumers,
 	struct regulator_bulk_data *consumers;
 	int i, ret;
 
-	devres = devm_kmalloc(dev, sizeof(*devres), GFP_KERNEL);
+	devres = devm_kmalloc_obj(dev, *devres);
 	if (!devres)
 		return -ENOMEM;
 
-	devres->consumers = devm_kcalloc(dev, num_consumers, sizeof(*consumers),
-					 GFP_KERNEL);
+	devres->consumers = devm_kzalloc_objs(dev, *consumers, num_consumers);
 	consumers = devres->consumers;
 	if (!consumers)
 		return -ENOMEM;
@@ -470,8 +470,11 @@ struct regulator_dev *devm_regulator_register(struct device *dev,
 
 	ptr = devres_alloc(devm_rdev_release, sizeof(*ptr),
 			   GFP_KERNEL);
-	if (!ptr)
+	if (!ptr) {
+		if (config && config->ena_gpiod)
+			gpiod_put(config->ena_gpiod);
 		return ERR_PTR(-ENOMEM);
+	}
 
 	rdev = regulator_register(dev, regulator_desc, config);
 	if (!IS_ERR(rdev)) {
@@ -751,7 +754,7 @@ EXPORT_SYMBOL_GPL(devm_regulator_irq_helper);
 
 #if IS_ENABLED(CONFIG_OF)
 static struct regulator *_devm_of_regulator_get(struct device *dev, struct device_node *node,
-						const char *id, int get_type)
+						const char *id, enum regulator_get_type get_type)
 {
 	struct regulator **ptr, *regulator;
 

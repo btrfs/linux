@@ -53,6 +53,8 @@ struct tls_rec;
 
 /* Maximum data size carried in a TLS record */
 #define TLS_MAX_PAYLOAD_SIZE		((size_t)1 << 14)
+/* Minimum record size limit as per RFC8449 */
+#define TLS_MIN_RECORD_SIZE_LIM		((size_t)1 << 6)
 
 #define TLS_HEADER_SIZE			5
 #define TLS_NONCE_OFFSET		TLS_HEADER_SIZE
@@ -83,7 +85,6 @@ enum {
 	TLS_BASE,
 	TLS_SW,
 	TLS_HW,
-	TLS_HW_RECORD,
 	TLS_NUM_CONFIG,
 };
 
@@ -109,10 +110,15 @@ struct tls_sw_context_tx {
 struct tls_strparser {
 	struct sock *sk;
 
+	/* Bitfield word and msg_ready are serialized by the lower
+	 * socket lock; BH and worker contexts both acquire it.
+	 */
 	u32 mark : 8;
 	u32 stopped : 1;
 	u32 copy_mode : 1;
 	u32 mixed_decrypted : 1;
+
+	u32 msg_announced : 1;
 
 	bool msg_ready;
 
@@ -133,6 +139,7 @@ struct tls_sw_context_rx {
 	u8 zc_capable:1;
 	u8 reader_contended:1;
 	bool key_update_pending;
+	u8 empty_run;
 
 	struct tls_strparser strp;
 
@@ -222,10 +229,9 @@ struct tls_context {
 	/* read-only cache line */
 	struct tls_prot_info prot_info;
 
-	u8 tx_conf:3;
-	u8 rx_conf:3;
-	u8 zerocopy_sendfile:1;
-	u8 rx_no_pad:1;
+	u8 tx_conf;
+	u8 rx_conf;
+	u16 tx_max_payload_len;
 
 	int (*push_pending_record)(struct sock *sk, int flags);
 	void (*sk_write_space)(struct sock *sk);
@@ -244,6 +250,8 @@ struct tls_context {
 
 	bool splicing_pages;
 	bool pending_open_record_frags;
+	bool zerocopy_sendfile;
+	bool rx_no_pad;
 
 	struct mutex tx_lock; /* protects partially_sent_* fields and
 			       * per-type TX fields
@@ -503,7 +511,8 @@ static inline bool tls_is_sk_rx_device_offloaded(struct sock *sk)
 	if (!sk_fullsock(sk) ||
 	    smp_load_acquire(&sk->sk_destruct) != tls_device_sk_destruct)
 		return false;
-	return tls_get_ctx(sk)->rx_conf == TLS_HW;
+	/* Pairs with RX mode publication in tls_set_device_offload_rx(). */
+	return smp_load_acquire(&tls_get_ctx(sk)->rx_conf) == TLS_HW;
 }
 #endif
 #endif /* _TLS_OFFLOAD_H */

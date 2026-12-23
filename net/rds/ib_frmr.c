@@ -45,9 +45,17 @@ rds_transition_frwr_state(struct rds_ib_mr *ibmr,
 		 */
 		smp_mb__before_atomic();
 		atomic_dec(&ibmr->ic->i_fastreg_inuse_count);
-		if (waitqueue_active(&rds_ib_ring_empty_wait))
-			wake_up(&rds_ib_ring_empty_wait);
 	}
+}
+
+/* Return an i_fastreg_wrs slot and wake rds_ib_conn_path_shutdown(), which
+ * waits for all slots to be back.
+ */
+static void rds_ib_put_fastreg_wr(struct rds_ib_connection *ic)
+{
+	atomic_inc(&ic->i_fastreg_wrs);
+	if (wq_has_sleeper(&rds_ib_ring_empty_wait))
+		wake_up(&rds_ib_ring_empty_wait);
 }
 
 static struct rds_ib_mr *rds_ib_alloc_frmr(struct rds_ib_device *rds_ibdev,
@@ -184,7 +192,7 @@ static int rds_ib_post_reg_frmr(struct rds_ib_mr *ibmr)
 	return ret;
 
 out_inc:
-	atomic_inc(&ibmr->ic->i_fastreg_wrs);
+	rds_ib_put_fastreg_wr(ibmr->ic);
 	return ret;
 }
 
@@ -204,19 +212,16 @@ static int rds_ib_map_frmr(struct rds_ib_device *rds_ibdev,
 	 */
 	rds_ib_teardown_mr(ibmr);
 
-	ibmr->sg = sg;
-	ibmr->sg_len = sg_len;
-	ibmr->sg_dma_len = 0;
 	frmr->sg_byte_len = 0;
-	WARN_ON(ibmr->sg_dma_len);
-	ibmr->sg_dma_len = ib_dma_map_sg(dev, ibmr->sg, ibmr->sg_len,
+	ibmr->sg_dma_len = ib_dma_map_sg(dev, sg, sg_len,
 					 DMA_BIDIRECTIONAL);
 	if (unlikely(!ibmr->sg_dma_len)) {
 		pr_warn("RDS/IB: %s failed!\n", __func__);
 		return -EBUSY;
 	}
 
-	frmr->sg_byte_len = 0;
+	ibmr->sg = sg;
+	ibmr->sg_len = sg_len;
 	frmr->dma_npages = 0;
 	len = 0;
 
@@ -264,6 +269,8 @@ out_unmap:
 	ib_dma_unmap_sg(rds_ibdev->dev, ibmr->sg, ibmr->sg_len,
 			DMA_BIDIRECTIONAL);
 	ibmr->sg_dma_len = 0;
+	ibmr->sg = NULL;
+	ibmr->sg_len = 0;
 	return ret;
 }
 
@@ -302,7 +309,7 @@ static int rds_ib_post_inv(struct rds_ib_mr *ibmr)
 		 * before incrementing i_fastreg_wrs
 		 */
 		smp_mb__before_atomic();
-		atomic_inc(&ibmr->ic->i_fastreg_wrs);
+		rds_ib_put_fastreg_wr(ibmr->ic);
 		pr_err("RDS/IB: %s returned error(%d)\n", __func__, ret);
 		goto out;
 	}
@@ -355,7 +362,7 @@ void rds_ib_mr_cqe_handler(struct rds_ib_connection *ic, struct ib_wc *wc)
 	 * before incrementing i_fastreg_wrs
 	 */
 	smp_mb__before_atomic();
-	atomic_inc(&ic->i_fastreg_wrs);
+	rds_ib_put_fastreg_wr(ic);
 }
 
 void rds_ib_unreg_frmr(struct list_head *list, unsigned int *nfreed,

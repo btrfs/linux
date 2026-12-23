@@ -14,6 +14,7 @@
 #include <linux/in.h>
 #include <linux/etherdevice.h>
 #include <linux/spinlock.h>
+#include <linux/string.h>
 #include <net/sock.h>
 #include <net/ip.h>
 #include <net/icmp.h>
@@ -152,13 +153,9 @@ static void l2tp_eth_delete(struct l2tp_session *session)
 
 		rtnl_lock();
 		dev = rtnl_dereference(spriv->dev);
-		if (dev) {
+		if (dev)
 			unregister_netdevice(dev);
-			rtnl_unlock();
-			module_put(THIS_MODULE);
-		} else {
-			rtnl_unlock();
-		}
+		rtnl_unlock();
 	}
 }
 
@@ -235,15 +232,15 @@ static int l2tp_eth_create(struct net *net, struct l2tp_tunnel *tunnel,
 	int rc;
 
 	if (cfg->ifname) {
-		strscpy(name, cfg->ifname, IFNAMSIZ);
+		strscpy(name, cfg->ifname);
 		name_assign_type = NET_NAME_USER;
 	} else {
-		strcpy(name, L2TP_ETH_DEV_NAME);
+		strscpy(name, L2TP_ETH_DEV_NAME);
 		name_assign_type = NET_NAME_ENUM;
 	}
 
 	session = l2tp_session_create(sizeof(*spriv), tunnel, session_id,
-				      peer_session_id, cfg);
+				      peer_session_id, cfg, THIS_MODULE);
 	if (IS_ERR(session)) {
 		rc = PTR_ERR(session);
 		goto err;
@@ -302,8 +299,6 @@ static int l2tp_eth_create(struct net *net, struct l2tp_tunnel *tunnel,
 
 	l2tp_session_put(session);
 
-	__module_get(THIS_MODULE);
-
 	return 0;
 
 err_sess_dev:
@@ -316,6 +311,7 @@ err:
 }
 
 static const struct l2tp_nl_cmd_ops l2tp_eth_nl_cmd_ops = {
+	.owner		= THIS_MODULE,
 	.session_create	= l2tp_eth_create,
 	.session_delete	= l2tp_session_delete,
 };

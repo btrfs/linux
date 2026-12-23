@@ -434,7 +434,7 @@ static int rk817_probe(struct snd_soc_component *component)
 
 static void rk817_remove(struct snd_soc_component *component)
 {
-	snd_soc_component_exit_regmap(component);
+	component->regmap = NULL;
 }
 
 static const struct snd_soc_component_driver soc_codec_dev_rk817 = {
@@ -475,9 +475,7 @@ static int rk817_platform_probe(struct platform_device *pdev)
 	struct rk817_codec_priv *rk817_codec_data;
 	int ret;
 
-	rk817_codec_data = devm_kzalloc(&pdev->dev,
-					sizeof(struct rk817_codec_priv),
-					GFP_KERNEL);
+	rk817_codec_data = devm_kzalloc_obj(&pdev->dev, struct rk817_codec_priv);
 	if (!rk817_codec_data)
 		return -ENOMEM;
 

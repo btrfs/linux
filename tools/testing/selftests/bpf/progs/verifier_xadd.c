@@ -26,6 +26,28 @@ __naked void xadd_w_check_unaligned_stack(void)
 "	::: __clobber_all);
 }
 
+char buf[128] __attribute__((aligned(64)));
+
+__noinline int fetch_inc(__u64 *p)
+{
+	__u64 val = 1;
+
+	if (p)
+		asm volatile ("%[val] = atomic_fetch_add((u64 *)(%[p] + 0), %[val]);"
+			      : [val]"+r"(val) : [p]"r"(p) : "memory");
+	return val;
+}
+
+/* The insn crosses a cache line. It runs, or it faults and is skipped. Both fetch 0. */
+SEC("tc")
+__description("xadd/dw check unaligned mem")
+__arch_x86_64 __arch_arm64 __load_if_JITed()
+__success __retval(0)
+int xadd_dw_check_unaligned_mem(void *ctx)
+{
+	return fetch_inc((__u64 *)(buf + 60));
+}
+
 SEC("tc")
 __description("xadd/w check unaligned map")
 __failure __msg("misaligned value access off")
@@ -119,6 +141,33 @@ __naked void src_dst_got_mangled_2(void)
 l0_%=:	r0 = 42;					\
 	exit;						\
 "	::: __clobber_all);
+}
+
+SEC("tc")
+__description("xadd with variable stack offset")
+__failure
+__msg("variable offset stack pointer cannot be passed into helper function")
+__msg("Verification failed: Memory Safety: Variable-offset stack access")
+__msg("The instruction would access the stack")
+__msg("Use a fixed stack offset for the instruction")
+__naked void xadd_variable_stack_offset(void)
+{
+	asm volatile ("					\
+	r1 = 0;						\
+	*(u64 *)(r10 - 16) = r1;			\
+	*(u64 *)(r10 - 8) = r1;				\
+	call %[bpf_get_prandom_u32];			\
+	r0 &= 8;					\
+	r1 = r10;					\
+	r1 += -16;					\
+	r1 += r0;					\
+	r2 = 1;						\
+	lock *(u64 *)(r1 + 0) += r2;			\
+	r0 = 0;						\
+	exit;						\
+"	:
+	: __imm(bpf_get_prandom_u32)
+	: __clobber_all);
 }
 
 char _license[] SEC("license") = "GPL";

@@ -27,6 +27,7 @@
 #include <linux/platform_device.h>
 #include <linux/pm_runtime.h>
 #include <linux/string_choices.h>
+#include <linux/units.h>
 
 #include "i2c-at91.h"
 
@@ -93,7 +94,7 @@ static void at91_calc_twi_clock(struct at91_twi_dev *dev)
 		 * hold.
 		 */
 		hold = DIV_ROUND_UP(t->sda_hold_ns
-				    * (clk_get_rate(dev->clk) / 1000), 1000000);
+				    * (clk_get_rate(dev->clk) / HZ_PER_KHZ), 1000000);
 		hold -= 3;
 		if (hold < 0)
 			hold = 0;
@@ -111,7 +112,7 @@ static void at91_calc_twi_clock(struct at91_twi_dev *dev)
 		 * peripheral clocks
 		 */
 		filter_width = DIV_ROUND_UP(t->digital_filter_width_ns
-				* (clk_get_rate(dev->clk) / 1000), 1000000);
+					    * (clk_get_rate(dev->clk) / HZ_PER_KHZ), 1000000);
 		if (filter_width > AT91_TWI_FILTR_THRES_MAX) {
 			dev_warn(dev->dev,
 				"Filter threshold set to its maximum value (%d instead of %d)\n",
@@ -256,8 +257,7 @@ static void at91_twi_write_data_dma(struct at91_twi_dev *dev)
 		goto error;
 	}
 
-	txdesc->callback = at91_twi_write_data_dma_callback;
-	txdesc->callback_param = dev;
+	dmaengine_desc_set_callback(txdesc, at91_twi_write_data_dma_callback, NULL, dev);
 
 	dma->xfer_in_progress = true;
 	dmaengine_submit(txdesc);
@@ -374,8 +374,7 @@ static void at91_twi_read_data_dma(struct at91_twi_dev *dev)
 		goto error;
 	}
 
-	rxdesc->callback = at91_twi_read_data_dma_callback;
-	rxdesc->callback_param = dev;
+	dmaengine_desc_set_callback(rxdesc, at91_twi_read_data_dma_callback, NULL, dev);
 
 	dma->xfer_in_progress = true;
 	dmaengine_submit(rxdesc);
@@ -817,11 +816,21 @@ static int at91_twi_configure_dma(struct at91_twi_dev *dev, u32 phy_addr)
 error:
 	if (ret != -EPROBE_DEFER)
 		dev_info(dev->dev, "can't get DMA channel, continue without DMA support\n");
+	at91_twi_dma_release(dev);
+	return ret;
+}
+
+void at91_twi_dma_release(struct at91_twi_dev *dev)
+{
+	struct at91_twi_dma *dma = &dev->dma;
+
 	if (dma->chan_rx)
 		dma_release_channel(dma->chan_rx);
 	if (dma->chan_tx)
 		dma_release_channel(dma->chan_tx);
-	return ret;
+	dma->chan_rx = NULL;
+	dma->chan_tx = NULL;
+	dev->use_dma = false;
 }
 
 static int at91_init_twi_recovery_gpio(struct platform_device *pdev,
@@ -911,8 +920,14 @@ int at91_twi_probe_master(struct platform_device *pdev,
 	at91_calc_twi_clock(dev);
 
 	rc = at91_init_twi_recovery_info(pdev, dev);
-	if (rc == -EPROBE_DEFER)
+	if (rc == -EPROBE_DEFER) {
+		/*
+		 * The DMA channels were already set up above, release them
+		 * before deferring the probe so they are not leaked.
+		 */
+		at91_twi_dma_release(dev);
 		return rc;
+	}
 
 	dev->adapter.algo = &at91_twi_algorithm;
 	dev->adapter.quirks = &at91_twi_quirks;

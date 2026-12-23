@@ -32,24 +32,25 @@
 
 /* 192-bit nonce, then 64-bit stream position */
 #define XCHACHA_IV_SIZE		32
+#define XCHACHA_NONCE_SIZE	24
 
 struct chacha_state {
 	u32 x[CHACHA_STATE_WORDS];
 };
 
 void chacha_block_generic(struct chacha_state *state,
-			  u8 out[CHACHA_BLOCK_SIZE], int nrounds);
+			  u8 out[at_least CHACHA_BLOCK_SIZE], int nrounds);
 static inline void chacha20_block(struct chacha_state *state,
-				  u8 out[CHACHA_BLOCK_SIZE])
+				  u8 out[at_least CHACHA_BLOCK_SIZE])
 {
 	chacha_block_generic(state, out, 20);
 }
 
 void hchacha_block_generic(const struct chacha_state *state,
-			   u32 out[HCHACHA_OUT_WORDS], int nrounds);
+			   u32 out[at_least HCHACHA_OUT_WORDS], int nrounds);
 
 void hchacha_block(const struct chacha_state *state,
-		   u32 out[HCHACHA_OUT_WORDS], int nrounds);
+		   u32 out[at_least HCHACHA_OUT_WORDS], int nrounds);
 
 enum chacha_constants { /* expand 32-byte k */
 	CHACHA_CONSTANT_EXPA = 0x61707865U,
@@ -67,8 +68,8 @@ static inline void chacha_init_consts(struct chacha_state *state)
 }
 
 static inline void chacha_init(struct chacha_state *state,
-			       const u32 key[CHACHA_KEY_WORDS],
-			       const u8 iv[CHACHA_IV_SIZE])
+			       const u32 key[at_least CHACHA_KEY_WORDS],
+			       const u8 iv[at_least CHACHA_IV_SIZE])
 {
 	chacha_init_consts(state);
 	state->x[4]  = key[0];
@@ -85,11 +86,35 @@ static inline void chacha_init(struct chacha_state *state,
 	state->x[15] = get_unaligned_le32(iv + 12);
 }
 
-void chacha_crypt(struct chacha_state *state, u8 *dst, const u8 *src,
-		  unsigned int bytes, int nrounds);
+/*
+ * Initialize @state for XChaCha with the given key and 192-bit nonce,
+ * starting at stream position 0.
+ */
+static inline void xchacha_init(struct chacha_state *state,
+				const u32 key[at_least CHACHA_KEY_WORDS],
+				const u8 nonce[at_least XCHACHA_NONCE_SIZE],
+				int nrounds)
+{
+	u32 subkey[HCHACHA_OUT_WORDS];
 
-static inline void chacha20_crypt(struct chacha_state *state,
-				  u8 *dst, const u8 *src, unsigned int bytes)
+	/* Compute the subkey given the original key and first 128 nonce bits */
+	chacha_init(state, key, nonce);
+	hchacha_block(state, subkey, nrounds);
+
+	memcpy(&state->x[4], subkey, sizeof(subkey));
+	state->x[12] = 0;
+	state->x[13] = 0;
+	state->x[14] = get_unaligned_le32(nonce + 16);
+	state->x[15] = get_unaligned_le32(nonce + 20);
+
+	memzero_explicit(subkey, sizeof(subkey));
+}
+
+void chacha_crypt(struct chacha_state *state, u8 *dst, const u8 *src,
+		  size_t bytes, int nrounds);
+
+static inline void chacha20_crypt(struct chacha_state *state, u8 *dst,
+				  const u8 *src, size_t bytes)
 {
 	chacha_crypt(state, dst, src, bytes, 20);
 }

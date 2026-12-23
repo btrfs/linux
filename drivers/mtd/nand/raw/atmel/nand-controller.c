@@ -263,9 +263,6 @@ struct atmel_hsmc_nand_controller {
 	struct completion complete;
 	u32 cfg;
 	int irq;
-
-	/* Only used when instantiating from legacy DT bindings. */
-	struct clk *clk;
 };
 
 static inline struct atmel_hsmc_nand_controller *
@@ -394,8 +391,7 @@ static int atmel_nand_dma_transfer(struct atmel_nand_controller *nc,
 		goto err_unmap;
 	}
 
-	tx->callback = atmel_nand_dma_transfer_finished;
-	tx->callback_param = &finished;
+	dmaengine_desc_set_callback(tx, atmel_nand_dma_transfer_finished, NULL, &finished);
 
 	cookie = dmaengine_submit(tx);
 	if (dma_submit_error(cookie)) {
@@ -1649,7 +1645,7 @@ static struct atmel_nand *atmel_nand_create(struct atmel_nand_controller *nc,
 		return ERR_PTR(-EINVAL);
 	}
 
-	nand = devm_kzalloc(nc->dev, struct_size(nand, cs, numcs), GFP_KERNEL);
+	nand = devm_kzalloc_flex(nc->dev, *nand, cs, numcs);
 	if (!nand)
 		return ERR_PTR(-ENOMEM);
 
@@ -1799,8 +1795,7 @@ atmel_nand_controller_legacy_add_nands(struct atmel_nand_controller *nc)
 	 * Legacy bindings only allow connecting a single NAND with a unique CS
 	 * line to the controller.
 	 */
-	nand = devm_kzalloc(nc->dev, sizeof(*nand) + sizeof(*nand->cs),
-			    GFP_KERNEL);
+	nand = devm_kzalloc_flex(nc->dev, *nand, cs, 1);
 	if (!nand)
 		return -ENOMEM;
 
@@ -1986,7 +1981,7 @@ static const struct of_device_id __maybe_unused atmel_ebi_csa_regmap_of_ids[] = 
 		.compatible = "microchip,sam9x60-sfr",
 		.data = &sam9x60_ebi_csa,
 	},
-	{ /* sentinel */ },
+	{ }
 };
 
 static int atmel_nand_attach_chip(struct nand_chip *chip)
@@ -2086,7 +2081,7 @@ static int atmel_nand_controller_init(struct atmel_nand_controller *nc,
 	if (!np) {
 		dev_err(dev, "Missing or invalid atmel,smc property\n");
 		ret = -EINVAL;
-		goto out_release_dma;
+		goto out_put_mck;
 	}
 
 	nc->smc = syscon_node_to_regmap(np);
@@ -2094,11 +2089,13 @@ static int atmel_nand_controller_init(struct atmel_nand_controller *nc,
 	if (IS_ERR(nc->smc)) {
 		ret = PTR_ERR(nc->smc);
 		dev_err(dev, "Could not get SMC regmap (err = %d)\n", ret);
-		goto out_release_dma;
+		goto out_put_mck;
 	}
 
 	return 0;
 
+out_put_mck:
+	clk_put(nc->mck);
 out_release_dma:
 	if (nc->dmac)
 		dma_release_channel(nc->dmac);
@@ -2150,6 +2147,14 @@ atmel_smc_nand_controller_init(struct atmel_smc_nand_controller *nc)
 	return 0;
 }
 
+static void atmel_hsmc_nand_clk_cleanup(void *data)
+{
+	struct clk *clk = data;
+
+	clk_disable_unprepare(clk);
+	clk_put(clk);
+}
+
 static int
 atmel_hsmc_nand_controller_legacy_init(struct atmel_hsmc_nand_controller *nc)
 {
@@ -2163,6 +2168,7 @@ atmel_hsmc_nand_controller_legacy_init(struct atmel_hsmc_nand_controller *nc)
 	struct device_node *nand_np, *nfc_np;
 	void __iomem *iomem;
 	struct resource res;
+	struct clk *clk;
 	int ret;
 
 	nand_np = dev->of_node;
@@ -2172,20 +2178,25 @@ atmel_hsmc_nand_controller_legacy_init(struct atmel_hsmc_nand_controller *nc)
 		return -ENODEV;
 	}
 
-	nc->clk = of_clk_get(nfc_np, 0);
-	if (IS_ERR(nc->clk)) {
-		ret = PTR_ERR(nc->clk);
+	clk = of_clk_get(nfc_np, 0);
+	if (IS_ERR(clk)) {
+		ret = PTR_ERR(clk);
 		dev_err(dev, "Failed to retrieve HSMC clock (err = %d)\n",
 			ret);
 		goto out;
 	}
 
-	ret = clk_prepare_enable(nc->clk);
+	ret = clk_prepare_enable(clk);
 	if (ret) {
 		dev_err(dev, "Failed to enable the HSMC clock (err = %d)\n",
 			ret);
+		clk_put(clk);
 		goto out;
 	}
+
+	ret = devm_add_action_or_reset(dev, atmel_hsmc_nand_clk_cleanup, clk);
+	if (ret)
+		goto out;
 
 	nc->irq = of_irq_get(nand_np, 0);
 	if (nc->irq <= 0) {
@@ -2304,10 +2315,8 @@ atmel_hsmc_nand_controller_init(struct atmel_hsmc_nand_controller *nc)
 
 	nc->sram.pool = of_gen_pool_get(nc->base.dev->of_node,
 					 "atmel,nfc-sram", 0);
-	if (!nc->sram.pool) {
-		dev_err(nc->base.dev, "Missing SRAM\n");
-		return -ENOMEM;
-	}
+	if (!nc->sram.pool)
+		return dev_err_probe(nc->base.dev, -EPROBE_DEFER, "Missing SRAM\n");
 
 	nc->sram.virt = (void __iomem *)gen_pool_dma_alloc(nc->sram.pool,
 							   ATMEL_NFC_SRAM_SIZE,
@@ -2340,11 +2349,6 @@ atmel_hsmc_nand_controller_remove(struct atmel_nand_controller *nc)
 			      (unsigned long)hsmc_nc->sram.virt,
 			      ATMEL_NFC_SRAM_SIZE);
 
-	if (hsmc_nc->clk) {
-		clk_disable_unprepare(hsmc_nc->clk);
-		clk_put(hsmc_nc->clk);
-	}
-
 	atmel_nand_controller_cleanup(nc);
 
 	return 0;
@@ -2357,7 +2361,7 @@ static int atmel_hsmc_nand_controller_probe(struct platform_device *pdev,
 	struct atmel_hsmc_nand_controller *nc;
 	int ret;
 
-	nc = devm_kzalloc(dev, sizeof(*nc), GFP_KERNEL);
+	nc = devm_kzalloc_obj(dev, *nc);
 	if (!nc)
 		return -ENOMEM;
 
@@ -2434,7 +2438,7 @@ static int atmel_smc_nand_controller_probe(struct platform_device *pdev,
 	struct atmel_smc_nand_controller *nc;
 	int ret;
 
-	nc = devm_kzalloc(dev, sizeof(*nc), GFP_KERNEL);
+	nc = devm_kzalloc_obj(dev, *nc);
 	if (!nc)
 		return -ENOMEM;
 
@@ -2585,7 +2589,7 @@ static const struct of_device_id atmel_nand_controller_of_ids[] = {
 		.compatible = "atmel,sama5d2-nand",
 		.data = &atmel_rm9200_nand_caps,
 	},
-	{ /* sentinel */ },
+	{ }
 };
 MODULE_DEVICE_TABLE(of, atmel_nand_controller_of_ids);
 

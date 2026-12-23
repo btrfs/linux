@@ -634,8 +634,6 @@ static int rzv2m_csi_probe(struct platform_device *pdev)
 	controller->use_gpio_descriptors = true;
 	controller->target_abort = rzv2m_csi_target_abort;
 
-	device_set_node(&controller->dev, dev_fwnode(dev));
-
 	ret = devm_request_irq(dev, irq, rzv2m_csi_irq_handler, 0,
 			       dev_name(dev), csi);
 	if (ret)
@@ -646,7 +644,9 @@ static int rzv2m_csi_probe(struct platform_device *pdev)
 	 * of Linux. Therefore, all we can do is make sure the reset is
 	 * deasserted.
 	 */
-	reset_control_deassert(rstc);
+	ret = reset_control_deassert(rstc);
+	if (ret)
+		return dev_err_probe(dev, ret, "failed to deassert reset\n");
 
 	/* Make sure the IP is in SW reset state */
 	ret = rzv2m_csi_sw_reset(csi, 1);

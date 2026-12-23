@@ -101,7 +101,7 @@ static int gnttab_apply(pte_t *pte, unsigned long addr, void *data)
 
 static int arch_gnttab_valloc(struct gnttab_vm_area *area, unsigned nr_frames)
 {
-	area->ptes = kmalloc_array(nr_frames, sizeof(*area->ptes), GFP_KERNEL);
+	area->ptes = kmalloc_objs(*area->ptes, nr_frames);
 	if (area->ptes == NULL)
 		return -ENOMEM;
 	area->area = get_vm_area(PAGE_SIZE * nr_frames, VM_IOREMAP);
@@ -147,6 +147,15 @@ int arch_gnttab_init(unsigned long nr_shared, unsigned long nr_status)
 err:
 	arch_gnttab_vfree(&gnttab_shared_vm_area);
 	return -ENOMEM;
+}
+
+void arch_gnttab_free(void)
+{
+	if (!xen_pv_domain())
+		return;
+
+	arch_gnttab_vfree(&gnttab_shared_vm_area);
+	arch_gnttab_vfree(&gnttab_status_vm_area);
 }
 
 #ifdef CONFIG_XEN_PVH

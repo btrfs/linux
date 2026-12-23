@@ -4,12 +4,16 @@
 #include <linux/limits.h>
 #include <linux/oom.h>
 #include <fcntl.h>
+#include <sched.h>
+#include <signal.h>
+#include <spawn.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 #include <sys/stat.h>
 #include <sys/types.h>
 #include <unistd.h>
+#include <sys/inotify.h>
 #include <sys/socket.h>
 #include <sys/wait.h>
 #include <arpa/inet.h>
@@ -17,21 +21,37 @@
 #include <netdb.h>
 #include <errno.h>
 #include <sys/mman.h>
+#include <sys/sysinfo.h>
 
-#include "../kselftest.h"
+#include "kselftest.h"
 #include "cgroup_util.h"
+
+/* enough page updates for a memory.stat read to flush, see MAX_VMSTAT_ERROR in test_kmem.c */
+#define MEMCG_FLUSH_BYTES	\
+	(2 * sysconf(_SC_PAGESIZE) * MEMCG_CHARGE_BATCH * get_nprocs())
 
 static bool has_localevents;
 static bool has_recursiveprot;
+static int page_size;
 
 int get_temp_fd(void)
 {
-	return open(".", O_TMPFILE | O_RDWR | O_EXCL);
+	char name[] = "./cgroup_test_XXXXXX";
+	int fd;
+
+	fd = open(".", O_TMPFILE | O_RDWR | O_EXCL, 0600);
+	if (fd >= 0 || errno != EOPNOTSUPP)
+		return fd;
+
+	fd = mkstemp(name);
+	if (fd >= 0)
+		unlink(name);
+	return fd;
 }
 
 int alloc_pagecache(int fd, size_t size)
 {
-	char buf[PAGE_SIZE];
+	char buf[BUF_SIZE];
 	struct stat st;
 	int i;
 
@@ -52,14 +72,30 @@ cleanup:
 	return -1;
 }
 
-int alloc_anon(const char *cgroup, void *arg)
+static char *alloc_and_populate_anon(size_t size)
 {
-	size_t size = (unsigned long)arg;
 	char *buf, *ptr;
 
 	buf = malloc(size);
-	for (ptr = buf; ptr < buf + size; ptr += PAGE_SIZE)
+	if (buf == NULL) {
+		fprintf(stderr, "malloc() failed\n");
+		return NULL;
+	}
+
+	for (ptr = buf; ptr < buf + size; ptr += page_size)
 		*ptr = 0;
+
+	return buf;
+}
+
+int alloc_anon(const char *cgroup, void *arg)
+{
+	size_t size = (unsigned long)arg;
+	char *buf;
+
+	buf = alloc_and_populate_anon(size);
+	if (!buf)
+		return -1;
 
 	free(buf);
 	return 0;
@@ -67,7 +103,7 @@ int alloc_anon(const char *cgroup, void *arg)
 
 int is_swap_enabled(void)
 {
-	char buf[PAGE_SIZE];
+	char buf[BUF_SIZE];
 	const char delim[] = "\n";
 	int cnt = 0;
 	char *line;
@@ -110,7 +146,7 @@ static int test_memcg_subtree_control(const char *root)
 {
 	char *parent, *child, *parent2 = NULL, *child2 = NULL;
 	int ret = KSFT_FAIL;
-	char buf[PAGE_SIZE];
+	char buf[BUF_SIZE];
 
 	/* Create two nested cgroups with the memory controller enabled */
 	parent = cg_name(root, "memcg_test_0");
@@ -171,27 +207,22 @@ cleanup_free:
 static int alloc_anon_50M_check(const char *cgroup, void *arg)
 {
 	size_t size = MB(50);
-	char *buf, *ptr;
-	long anon, current;
+	char *buf;
+	s64 anon, current;
 	int ret = -1;
 
-	buf = malloc(size);
-	if (buf == NULL) {
-		fprintf(stderr, "malloc() failed\n");
+	buf = alloc_and_populate_anon(size);
+	if (!buf)
 		return -1;
-	}
 
-	for (ptr = buf; ptr < buf + size; ptr += PAGE_SIZE)
-		*ptr = 0;
-
-	current = cg_read_long(cgroup, "memory.current");
-	if (current < size)
+	current = cg_read_s64(cgroup, "memory.current");
+	if (current < (s64)size)
 		goto cleanup;
 
 	if (!values_close(size, current, 3))
 		goto cleanup;
 
-	anon = cg_read_key_long(cgroup, "memory.stat", "anon ");
+	anon = cg_read_key_s64(cgroup, "memory.stat", "anon ");
 	if (anon < 0)
 		goto cleanup;
 
@@ -208,7 +239,7 @@ static int alloc_pagecache_50M_check(const char *cgroup, void *arg)
 {
 	size_t size = MB(50);
 	int ret = -1;
-	long current, file;
+	s64 current, file;
 	int fd;
 
 	fd = get_temp_fd();
@@ -218,11 +249,11 @@ static int alloc_pagecache_50M_check(const char *cgroup, void *arg)
 	if (alloc_pagecache(fd, size))
 		goto cleanup;
 
-	current = cg_read_long(cgroup, "memory.current");
-	if (current < size)
+	current = cg_read_s64(cgroup, "memory.current");
+	if (current < (s64)size)
 		goto cleanup;
 
-	file = cg_read_key_long(cgroup, "memory.stat", "file ");
+	file = cg_read_key_s64(cgroup, "memory.stat", "file ");
 	if (file < 0)
 		goto cleanup;
 
@@ -244,7 +275,8 @@ cleanup:
 static int test_memcg_current_peak(const char *root)
 {
 	int ret = KSFT_FAIL;
-	long current, peak, peak_reset;
+	s64 current, peak;
+	long peak_reset;
 	char *memcg;
 	bool fd2_closed = false, fd3_closed = false, fd4_closed = false;
 	int peak_fd = -1, peak_fd2 = -1, peak_fd3 = -1, peak_fd4 = -1;
@@ -257,18 +289,18 @@ static int test_memcg_current_peak(const char *root)
 	if (cg_create(memcg))
 		goto cleanup;
 
-	current = cg_read_long(memcg, "memory.current");
+	current = cg_read_s64(memcg, "memory.current");
 	if (current != 0)
 		goto cleanup;
 
-	peak = cg_read_long(memcg, "memory.peak");
+	peak = cg_read_s64(memcg, "memory.peak");
 	if (peak != 0)
 		goto cleanup;
 
 	if (cg_run(memcg, alloc_anon_50M_check, NULL))
 		goto cleanup;
 
-	peak = cg_read_long(memcg, "memory.peak");
+	peak = cg_read_s64(memcg, "memory.peak");
 	if (peak < MB(50))
 		goto cleanup;
 
@@ -324,7 +356,7 @@ static int test_memcg_current_peak(const char *root)
 		goto cleanup;
 
 	/* Make sure a completely independent read isn't affected by our  FD-local reset above*/
-	peak = cg_read_long(memcg, "memory.peak");
+	peak = cg_read_s64(memcg, "memory.peak");
 	if (peak < MB(50))
 		goto cleanup;
 
@@ -341,23 +373,23 @@ static int test_memcg_current_peak(const char *root)
 	if (peak_reset != sizeof(reset_string))
 		goto cleanup;
 
-	peak = cg_read_long_fd(peak_fd);
+	peak = cg_read_s64_fd(peak_fd);
 	if (peak > MB(30) || peak < 0)
 		goto cleanup;
 
 	if (cg_run(memcg, alloc_pagecache_50M_check, NULL))
 		goto cleanup;
 
-	peak = cg_read_long(memcg, "memory.peak");
+	peak = cg_read_s64(memcg, "memory.peak");
 	if (peak < MB(50))
 		goto cleanup;
 
 	/* Make sure everything is back to normal */
-	peak = cg_read_long_fd(peak_fd);
+	peak = cg_read_s64_fd(peak_fd);
 	if (peak < MB(50))
 		goto cleanup;
 
-	peak = cg_read_long_fd(peak_fd4);
+	peak = cg_read_s64_fd(peak_fd4);
 	if (peak < MB(50))
 		goto cleanup;
 
@@ -403,16 +435,11 @@ static int alloc_anon_noexit(const char *cgroup, void *arg)
 {
 	int ppid = getppid();
 	size_t size = (unsigned long)arg;
-	char *buf, *ptr;
+	char *buf;
 
-	buf = malloc(size);
-	if (buf == NULL) {
-		fprintf(stderr, "malloc() failed\n");
+	buf = alloc_and_populate_anon(size);
+	if (!buf)
 		return -1;
-	}
-
-	for (ptr = buf; ptr < buf + size; ptr += PAGE_SIZE)
-		*ptr = 0;
 
 	while (getppid() == ppid)
 		sleep(1);
@@ -438,7 +465,7 @@ static int cg_test_proc_killed(const char *cgroup)
 	return -1;
 }
 
-static bool reclaim_until(const char *memcg, long goal);
+static bool reclaim_until(const char *memcg, s64 goal);
 
 /*
  * First, this test creates the following hierarchy:
@@ -482,8 +509,8 @@ static int test_memcg_protection(const char *root, bool min)
 	char *parent[3] = {NULL};
 	char *children[4] = {NULL};
 	const char *attribute = min ? "memory.min" : "memory.low";
-	long c[4];
-	long current;
+	s64 c[4];
+	s64 current;
 	int i, attempts;
 	int fd;
 
@@ -506,7 +533,7 @@ static int test_memcg_protection(const char *root, bool min)
 	if (cg_create(parent[0]))
 		goto cleanup;
 
-	if (cg_read_long(parent[0], attribute)) {
+	if (cg_read_s64(parent[0], attribute)) {
 		/* No memory.min on older kernels is fine */
 		if (min)
 			ret = KSFT_SKIP;
@@ -558,7 +585,7 @@ static int test_memcg_protection(const char *root, bool min)
 		goto cleanup;
 
 	attempts = 0;
-	while (!values_close(cg_read_long(parent[1], "memory.current"),
+	while (!values_close(cg_read_s64(parent[1], "memory.current"),
 			     MB(150), 3)) {
 		if (attempts++ > 5)
 			break;
@@ -568,11 +595,11 @@ static int test_memcg_protection(const char *root, bool min)
 	if (cg_run(parent[2], alloc_anon, (void *)MB(148)))
 		goto cleanup;
 
-	if (!values_close(cg_read_long(parent[1], "memory.current"), MB(50), 3))
+	if (!values_close(cg_read_s64(parent[1], "memory.current"), MB(50), 3))
 		goto cleanup;
 
 	for (i = 0; i < ARRAY_SIZE(children); i++)
-		c[i] = cg_read_long(children[i], "memory.current");
+		c[i] = cg_read_s64(children[i], "memory.current");
 
 	if (!values_close(c[0], MB(29), 15))
 		goto cleanup;
@@ -593,7 +620,7 @@ static int test_memcg_protection(const char *root, bool min)
 	}
 
 	current = min ? MB(50) : MB(30);
-	if (!values_close(cg_read_long(parent[1], "memory.current"), current, 3))
+	if (!values_close(cg_read_s64(parent[1], "memory.current"), current, 3))
 		goto cleanup;
 
 	if (!reclaim_until(children[0], MB(10)))
@@ -613,10 +640,10 @@ static int test_memcg_protection(const char *root, bool min)
 	for (i = 0; i < ARRAY_SIZE(children); i++) {
 		int ignore_low_events_index = has_recursiveprot ? 2 : -1;
 		int no_low_events_index = 1;
-		long low, oom;
+		s64 low, oom;
 
-		oom = cg_read_key_long(children[i], "memory.events", "oom ");
-		low = cg_read_key_long(children[i], "memory.events", "low ");
+		oom = cg_read_key_s64(children[i], "memory.events", "oom ");
+		low = cg_read_key_s64(children[i], "memory.events", "low ");
 
 		if (oom)
 			goto cleanup;
@@ -665,11 +692,11 @@ static int alloc_pagecache_max_30M(const char *cgroup, void *arg)
 {
 	size_t size = MB(50);
 	int ret = -1;
-	long current, high, max;
+	s64 current, high, max;
 	int fd;
 
-	high = cg_read_long(cgroup, "memory.high");
-	max = cg_read_long(cgroup, "memory.max");
+	high = cg_read_s64(cgroup, "memory.high");
+	max = cg_read_s64(cgroup, "memory.max");
 	if (high != MB(30) && max != MB(30))
 		return -1;
 
@@ -680,7 +707,7 @@ static int alloc_pagecache_max_30M(const char *cgroup, void *arg)
 	if (alloc_pagecache(fd, size))
 		goto cleanup;
 
-	current = cg_read_long(cgroup, "memory.current");
+	current = cg_read_s64(cgroup, "memory.current");
 	if (!values_close(current, MB(30), 5))
 		goto cleanup;
 
@@ -701,7 +728,7 @@ static int test_memcg_high(const char *root)
 {
 	int ret = KSFT_FAIL;
 	char *memcg;
-	long high;
+	s64 high;
 
 	memcg = cg_name(root, "memcg_test");
 	if (!memcg)
@@ -728,7 +755,7 @@ static int test_memcg_high(const char *root)
 	if (cg_run(memcg, alloc_pagecache_max_30M, NULL))
 		goto cleanup;
 
-	high = cg_read_key_long(memcg, "memory.events", "high ");
+	high = cg_read_key_s64(memcg, "memory.events", "high ");
 	if (high <= 0)
 		goto cleanup;
 
@@ -764,8 +791,8 @@ static int test_memcg_high_sync(const char *root)
 {
 	int ret = KSFT_FAIL, pid, fd = -1;
 	char *memcg;
-	long pre_high, pre_max;
-	long post_high, post_max;
+	s64 pre_high, pre_max;
+	s64 post_high, post_max;
 
 	memcg = cg_name(root, "memcg_test");
 	if (!memcg)
@@ -774,8 +801,8 @@ static int test_memcg_high_sync(const char *root)
 	if (cg_create(memcg))
 		goto cleanup;
 
-	pre_high = cg_read_key_long(memcg, "memory.events", "high ");
-	pre_max = cg_read_key_long(memcg, "memory.events", "max ");
+	pre_high = cg_read_key_s64(memcg, "memory.events", "high ");
+	pre_max = cg_read_key_s64(memcg, "memory.events", "max ");
 	if (pre_high < 0 || pre_max < 0)
 		goto cleanup;
 
@@ -798,8 +825,8 @@ static int test_memcg_high_sync(const char *root)
 
 	cg_wait_for(fd);
 
-	post_high = cg_read_key_long(memcg, "memory.events", "high ");
-	post_max = cg_read_key_long(memcg, "memory.events", "max ");
+	post_high = cg_read_key_s64(memcg, "memory.events", "high ");
+	post_max = cg_read_key_s64(memcg, "memory.events", "max ");
 	if (post_high < 0 || post_max < 0)
 		goto cleanup;
 
@@ -826,7 +853,7 @@ static int test_memcg_max(const char *root)
 {
 	int ret = KSFT_FAIL;
 	char *memcg;
-	long current, max;
+	s64 current, max;
 
 	memcg = cg_name(root, "memcg_test");
 	if (!memcg)
@@ -851,11 +878,11 @@ static int test_memcg_max(const char *root)
 	if (cg_run(memcg, alloc_pagecache_max_30M, NULL))
 		goto cleanup;
 
-	current = cg_read_long(memcg, "memory.current");
+	current = cg_read_s64(memcg, "memory.current");
 	if (current > MB(30) || !current)
 		goto cleanup;
 
-	max = cg_read_key_long(memcg, "memory.events", "max ");
+	max = cg_read_key_s64(memcg, "memory.events", "max ");
 	if (max <= 0)
 		goto cleanup;
 
@@ -883,15 +910,15 @@ cleanup:
  * false if memory.reclaim's error codes do not make sense, even if
  * the usage goal was satisfied.
  */
-static bool reclaim_until(const char *memcg, long goal)
+static bool reclaim_until(const char *memcg, s64 goal)
 {
 	char buf[64];
 	int retries, err;
-	long current, to_reclaim;
+	s64 current, to_reclaim;
 	bool reclaimed = false;
 
 	for (retries = 5; retries > 0; retries--) {
-		current = cg_read_long(memcg, "memory.current");
+		current = cg_read_s64(memcg, "memory.current");
 
 		if (current < goal || values_close(current, goal, 3))
 			break;
@@ -900,7 +927,7 @@ static bool reclaim_until(const char *memcg, long goal)
 			return false;
 
 		to_reclaim = current - goal;
-		snprintf(buf, sizeof(buf), "%ld", to_reclaim);
+		snprintf(buf, sizeof(buf), "%" PRId64, to_reclaim);
 		err = cg_write(memcg, "memory.reclaim", buf);
 		if (!err)
 			reclaimed = true;
@@ -920,7 +947,7 @@ static int test_memcg_reclaim(const char *root)
 	int fd = -1;
 	int retries;
 	char *memcg;
-	long current, expected_usage;
+	s64 current, expected_usage;
 
 	memcg = cg_name(root, "memcg_test");
 	if (!memcg)
@@ -929,7 +956,7 @@ static int test_memcg_reclaim(const char *root)
 	if (cg_create(memcg))
 		goto cleanup;
 
-	current = cg_read_long(memcg, "memory.current");
+	current = cg_read_s64(memcg, "memory.current");
 	if (current != 0)
 		goto cleanup;
 
@@ -954,14 +981,14 @@ static int test_memcg_reclaim(const char *root)
 	 * retries).
 	 */
 	retries = 5;
-	while (!values_close(cg_read_long(memcg, "memory.current"),
-			    expected_usage, 10)) {
+	while (!values_close(cg_read_s64(memcg, "memory.current"),
+			     expected_usage, 10)) {
 		if (retries--) {
 			sleep(1);
 			continue;
 		} else {
 			fprintf(stderr,
-				"failed to allocate %ld for memcg reclaim test\n",
+				"failed to allocate %" PRId64 " for memcg reclaim test\n",
 				expected_usage);
 			goto cleanup;
 		}
@@ -987,24 +1014,19 @@ static int alloc_anon_50M_check_swap(const char *cgroup, void *arg)
 {
 	long mem_max = (long)arg;
 	size_t size = MB(50);
-	char *buf, *ptr;
-	long mem_current, swap_current;
+	char *buf;
+	s64 mem_current, swap_current;
 	int ret = -1;
 
-	buf = malloc(size);
-	if (buf == NULL) {
-		fprintf(stderr, "malloc() failed\n");
+	buf = alloc_and_populate_anon(size);
+	if (!buf)
 		return -1;
-	}
 
-	for (ptr = buf; ptr < buf + size; ptr += PAGE_SIZE)
-		*ptr = 0;
-
-	mem_current = cg_read_long(cgroup, "memory.current");
+	mem_current = cg_read_s64(cgroup, "memory.current");
 	if (!mem_current || !values_close(mem_current, mem_max, 3))
 		goto cleanup;
 
-	swap_current = cg_read_long(cgroup, "memory.swap.current");
+	swap_current = cg_read_s64(cgroup, "memory.swap.current");
 	if (!swap_current ||
 	    !values_close(mem_current + swap_current, size, 3))
 		goto cleanup;
@@ -1024,7 +1046,7 @@ static int test_memcg_swap_max_peak(const char *root)
 {
 	int ret = KSFT_FAIL;
 	char *memcg;
-	long max, peak;
+	s64 max, peak;
 	struct stat ss;
 	int swap_peak_fd = -1, mem_peak_fd = -1;
 
@@ -1041,7 +1063,7 @@ static int test_memcg_swap_max_peak(const char *root)
 	if (cg_create(memcg))
 		goto cleanup;
 
-	if (cg_read_long(memcg, "memory.swap.current")) {
+	if (cg_read_s64(memcg, "memory.swap.current")) {
 		ret = KSFT_SKIP;
 		goto cleanup;
 	}
@@ -1073,10 +1095,10 @@ static int test_memcg_swap_max_peak(const char *root)
 	if (mem_peak_fd == -1)
 		goto cleanup;
 
-	if (cg_read_long(memcg, "memory.swap.peak"))
+	if (cg_read_s64(memcg, "memory.swap.peak"))
 		goto cleanup;
 
-	if (cg_read_long_fd(swap_peak_fd))
+	if (cg_read_s64_fd(swap_peak_fd))
 		goto cleanup;
 
 	/* switch the swap and mem fds into local-peak tracking mode*/
@@ -1085,20 +1107,20 @@ static int test_memcg_swap_max_peak(const char *root)
 	if (peak_reset != sizeof(reset_string))
 		goto cleanup;
 
-	if (cg_read_long_fd(swap_peak_fd))
+	if (cg_read_s64_fd(swap_peak_fd))
 		goto cleanup;
 
-	if (cg_read_long(memcg, "memory.peak"))
+	if (cg_read_s64(memcg, "memory.peak"))
 		goto cleanup;
 
-	if (cg_read_long_fd(mem_peak_fd))
+	if (cg_read_s64_fd(mem_peak_fd))
 		goto cleanup;
 
 	peak_reset = write(mem_peak_fd, reset_string, sizeof(reset_string));
 	if (peak_reset != sizeof(reset_string))
 		goto cleanup;
 
-	if (cg_read_long_fd(mem_peak_fd))
+	if (cg_read_s64_fd(mem_peak_fd))
 		goto cleanup;
 
 	if (cg_read_strcmp(memcg, "memory.max", "max\n"))
@@ -1117,25 +1139,25 @@ static int test_memcg_swap_max_peak(const char *root)
 	if (!cg_run(memcg, alloc_anon, (void *)MB(100)))
 		goto cleanup;
 
-	if (cg_read_key_long(memcg, "memory.events", "oom ") != 1)
+	if (cg_read_key_s64(memcg, "memory.events", "oom ") != 1)
 		goto cleanup;
 
-	if (cg_read_key_long(memcg, "memory.events", "oom_kill ") != 1)
+	if (cg_read_key_s64(memcg, "memory.events", "oom_kill ") != 1)
 		goto cleanup;
 
-	peak = cg_read_long(memcg, "memory.peak");
+	peak = cg_read_s64(memcg, "memory.peak");
 	if (peak < MB(29))
 		goto cleanup;
 
-	peak = cg_read_long(memcg, "memory.swap.peak");
+	peak = cg_read_s64(memcg, "memory.swap.peak");
 	if (peak < MB(29))
 		goto cleanup;
 
-	peak = cg_read_long_fd(mem_peak_fd);
+	peak = cg_read_s64_fd(mem_peak_fd);
 	if (peak < MB(29))
 		goto cleanup;
 
-	peak = cg_read_long_fd(swap_peak_fd);
+	peak = cg_read_s64_fd(swap_peak_fd);
 	if (peak < MB(29))
 		goto cleanup;
 
@@ -1160,7 +1182,7 @@ static int test_memcg_swap_max_peak(const char *root)
 	if (peak_reset != sizeof(reset_string))
 		goto cleanup;
 
-	peak = cg_read_long_fd(swap_peak_fd);
+	peak = cg_read_s64_fd(swap_peak_fd);
 	if (peak > MB(10))
 		goto cleanup;
 
@@ -1168,36 +1190,36 @@ static int test_memcg_swap_max_peak(const char *root)
 	 * The cgroup is now empty, but there may be a page or two associated
 	 * with the open FD accounted to it.
 	 */
-	peak = cg_read_long_fd(mem_peak_fd);
+	peak = cg_read_s64_fd(mem_peak_fd);
 	if (peak > MB(1))
 		goto cleanup;
 
-	if (cg_read_long(memcg, "memory.peak") < MB(29))
+	if (cg_read_s64(memcg, "memory.peak") < MB(29))
 		goto cleanup;
 
-	if (cg_read_long(memcg, "memory.swap.peak") < MB(29))
+	if (cg_read_s64(memcg, "memory.swap.peak") < MB(29))
 		goto cleanup;
 
 	if (cg_run(memcg, alloc_anon_50M_check_swap, (void *)MB(30)))
 		goto cleanup;
 
-	max = cg_read_key_long(memcg, "memory.events", "max ");
+	max = cg_read_key_s64(memcg, "memory.events", "max ");
 	if (max <= 0)
 		goto cleanup;
 
-	peak = cg_read_long(memcg, "memory.peak");
+	peak = cg_read_s64(memcg, "memory.peak");
 	if (peak < MB(29))
 		goto cleanup;
 
-	peak = cg_read_long(memcg, "memory.swap.peak");
+	peak = cg_read_s64(memcg, "memory.swap.peak");
 	if (peak < MB(29))
 		goto cleanup;
 
-	peak = cg_read_long_fd(mem_peak_fd);
+	peak = cg_read_s64_fd(mem_peak_fd);
 	if (peak < MB(29))
 		goto cleanup;
 
-	peak = cg_read_long_fd(swap_peak_fd);
+	peak = cg_read_s64_fd(swap_peak_fd);
 	if (peak < MB(19))
 		goto cleanup;
 
@@ -1243,10 +1265,10 @@ static int test_memcg_oom_events(const char *root)
 	if (cg_read_strcmp(memcg, "cgroup.procs", ""))
 		goto cleanup;
 
-	if (cg_read_key_long(memcg, "memory.events", "oom ") != 1)
+	if (cg_read_key_s64(memcg, "memory.events", "oom ") != 1)
 		goto cleanup;
 
-	if (cg_read_key_long(memcg, "memory.events", "oom_kill ") != 1)
+	if (cg_read_key_s64(memcg, "memory.events", "oom_kill ") != 1)
 		goto cleanup;
 
 	ret = KSFT_PASS;
@@ -1278,8 +1300,11 @@ static int tcp_server(const char *cgroup, void *arg)
 	saddr.sin6_port = htons(srv_args->port);
 
 	sk = socket(AF_INET6, SOCK_STREAM, 0);
-	if (sk < 0)
+	if (sk < 0) {
+		/* Pass back errno to the ctl_fd */
+		write(ctl_fd, &errno, sizeof(errno));
 		return ret;
+	}
 
 	if (setsockopt(sk, SOL_SOCKET, SO_REUSEADDR, &yes, sizeof(yes)) < 0)
 		goto cleanup;
@@ -1304,7 +1329,7 @@ static int tcp_server(const char *cgroup, void *arg)
 
 	ret = -1;
 	for (;;) {
-		uint8_t buf[0x100000];
+		static uint8_t buf[0x100000];
 
 		if (write(client_sk, buf, sizeof(buf)) <= 0) {
 			if (errno == ECONNRESET)
@@ -1325,40 +1350,54 @@ static int tcp_client(const char *cgroup, unsigned short port)
 	const char server[] = "localhost";
 	struct addrinfo *ai;
 	char servport[6];
-	int retries = 0x10; /* nice round number */
+	long budget = 4 * MEMCG_FLUSH_BYTES;
+	int rcvbuf = 64 * 1024;
 	int sk, ret;
-	long allocated;
+	s64 allocated;
 
-	allocated = cg_read_long(cgroup, "memory.current");
+	allocated = cg_read_s64(cgroup, "memory.current");
+	if (allocated < 0)
+		return KSFT_FAIL;
+
 	snprintf(servport, sizeof(servport), "%hd", port);
 	ret = getaddrinfo(server, servport, NULL, &ai);
 	if (ret)
 		return ret;
 
+	ret = KSFT_FAIL;
+
 	sk = socket(ai->ai_family, ai->ai_socktype, ai->ai_protocol);
 	if (sk < 0)
 		goto free_ainfo;
+
+	/* keep the data in the server's socket, the one charged to the cgroup */
+	ret = setsockopt(sk, SOL_SOCKET, SO_RCVBUF, &rcvbuf, sizeof(rcvbuf));
+	if (ret < 0)
+		goto close_sk;
 
 	ret = connect(sk, ai->ai_addr, ai->ai_addrlen);
 	if (ret < 0)
 		goto close_sk;
 
 	ret = KSFT_FAIL;
-	while (retries--) {
+	while (budget > 0) {
 		uint8_t buf[0x100000];
-		long current, sock;
+		s64 current, sock;
+		ssize_t len;
 
-		if (read(sk, buf, sizeof(buf)) <= 0)
+		len = read(sk, buf, sizeof(buf));
+		if (len <= 0)
 			goto close_sk;
+		budget -= len;
 
-		current = cg_read_long(cgroup, "memory.current");
-		sock = cg_read_key_long(cgroup, "memory.stat", "sock ");
+		current = cg_read_s64(cgroup, "memory.current");
+		sock = cg_read_key_s64(cgroup, "memory.stat", "sock ");
 
 		if (current < 0 || sock < 0)
 			goto close_sk;
 
 		/* exclude the memory not related to socket connection */
-		if (values_close(current - allocated, sock, 10)) {
+		if (sock > 0 && values_close(current - allocated, sock, 10)) {
 			ret = KSFT_PASS;
 			break;
 		}
@@ -1369,6 +1408,24 @@ close_sk:
 free_ainfo:
 	freeaddrinfo(ai);
 	return ret;
+}
+
+static bool memcg_sockets_disabled(void)
+{
+	char buf[4 * BUF_SIZE], *opt;
+
+	if (read_text("/proc/cmdline", buf, sizeof(buf)) <= 0)
+		return false;
+
+	for (opt = strstr(buf, "cgroup.memory="); opt;
+	     opt = strstr(opt + 1, "cgroup.memory=")) {
+		char *end = strchrnul(opt, ' ');
+		char *ns = strstr(opt, "nosocket");
+
+		if (ns && ns < end)
+			return true;
+	}
+	return false;
 }
 
 /*
@@ -1384,6 +1441,11 @@ static int test_memcg_sock(const char *root)
 	int bind_retries = 5, ret = KSFT_FAIL, pid, err;
 	unsigned short port;
 	char *memcg;
+	s64 sock_post = -1;
+	int flush_rounds = 3;
+
+	if (memcg_sockets_disabled())
+		return KSFT_SKIP;
 
 	memcg = cg_name(root, "memcg_test");
 	if (!memcg)
@@ -1401,13 +1463,24 @@ static int test_memcg_sock(const char *root)
 		port = args.port = 1000 + rand() % 60000;
 
 		pid = cg_run_nowait(memcg, tcp_server, &args);
-		if (pid < 0)
+		if (pid < 0) {
+			close(args.ctl[0]);
+			close(args.ctl[1]);
 			goto cleanup;
+		}
 
 		close(args.ctl[1]);
-		if (read(args.ctl[0], &err, sizeof(err)) != sizeof(err))
+		if (read(args.ctl[0], &err, sizeof(err)) != sizeof(err)) {
+			close(args.ctl[0]);
 			goto cleanup;
+		}
 		close(args.ctl[0]);
+
+		/* Skip if address family not supported by protocol */
+		if (err == EAFNOSUPPORT) {
+			ret = KSFT_SKIP;
+			goto cleanup;
+		}
 
 		if (!err)
 			break;
@@ -1429,10 +1502,19 @@ static int test_memcg_sock(const char *root)
 	if (WEXITSTATUS(err))
 		goto cleanup;
 
-	if (cg_read_long(memcg, "memory.current") < 0)
+	if (cg_read_s64(memcg, "memory.current") < 0)
 		goto cleanup;
 
-	if (cg_read_key_long(memcg, "memory.stat", "sock "))
+	/* the uncharge is done, but a flush still walking the CPUs can hide it from a read */
+	while (flush_rounds--) {
+		if (cg_run(memcg, alloc_anon, (void *)MEMCG_FLUSH_BYTES))
+			goto cleanup;
+
+		sock_post = cg_read_key_s64(memcg, "memory.stat", "sock ");
+		if (!sock_post)
+			break;
+	}
+	if (sock_post)
 		goto cleanup;
 
 	ret = KSFT_PASS;
@@ -1454,7 +1536,7 @@ static int test_memcg_oom_group_leaf_events(const char *root)
 {
 	int ret = KSFT_FAIL;
 	char *parent, *child;
-	long parent_oom_events;
+	s64 parent_oom_events;
 
 	parent = cg_name(root, "memcg_test_0");
 	child = cg_name(root, "memcg_test_0/memcg_test_1");
@@ -1489,11 +1571,11 @@ static int test_memcg_oom_group_leaf_events(const char *root)
 	if (cg_test_proc_killed(child))
 		goto cleanup;
 
-	if (cg_read_key_long(child, "memory.events", "oom_kill ") <= 0)
+	if (cg_read_key_s64(child, "memory.events", "oom_kill ") <= 0)
 		goto cleanup;
 
-	parent_oom_events = cg_read_key_long(
-			parent, "memory.events", "oom_kill ");
+	parent_oom_events =
+		cg_read_key_s64(parent, "memory.events", "oom_kill ");
 	/*
 	 * If memory_localevents is not enabled (the default), the parent should
 	 * count OOM events in its children groups. Otherwise, it should not
@@ -1609,7 +1691,7 @@ static int test_memcg_oom_group_score_events(const char *root)
 	if (!cg_run(memcg, alloc_anon, (void *)MB(100)))
 		goto cleanup;
 
-	if (cg_read_key_long(memcg, "memory.events", "oom_kill ") != 3)
+	if (cg_read_key_s64(memcg, "memory.events", "oom_kill ") != 3)
 		goto cleanup;
 
 	if (kill(safe_pid, SIGKILL))
@@ -1618,6 +1700,503 @@ static int test_memcg_oom_group_score_events(const char *root)
 	ret = KSFT_PASS;
 
 cleanup:
+	if (memcg)
+		cg_destroy(memcg);
+	free(memcg);
+
+	return ret;
+}
+
+/*
+ * A vfork() child borrows the mm of the process that created it until it
+ * execs or exits. The three tests below have such a child in a cgroup that
+ * runs out of memory. The oom killer may kill the child but it must not kill
+ * the process the mm belongs to through it.
+ */
+struct vfork_test {
+	int ready[2];
+	const char *child_adj;
+	bool clone_parent;
+	size_t size;
+};
+
+/* Runs as the vfork() child: no more than a vfork() child may do. */
+static int vfork_child_wait(void *arg)
+{
+	struct vfork_test *t = arg;
+	pid_t pid = getpid();
+	int fd;
+
+	fd = open("/proc/self/oom_score_adj", O_WRONLY);
+	if (fd < 0)
+		_exit(1);
+	if (write(fd, t->child_adj, strlen(t->child_adj)) < 0)
+		_exit(1);
+	close(fd);
+
+	if (write(t->ready[1], &pid, sizeof(pid)) != sizeof(pid))
+		_exit(1);
+
+	for (;;)
+		pause();
+	return 0;
+}
+
+/* A process with OOM_SCORE_ADJ_MIN that is stuck in vfork() or clone(). */
+static int vfork_parent_fn(const char *cgroup, void *arg)
+{
+	struct vfork_test *t = arg;
+	size_t stack_size = 64 * 1024;
+	char *stack;
+	pid_t pid;
+
+	if (set_oom_adj_score(getpid(), OOM_SCORE_ADJ_MIN))
+		return -1;
+
+	/* What the child would be scored with if it wasn't skipped. */
+	if (t->size && !alloc_and_populate_anon(t->size))
+		return -1;
+
+	if (t->clone_parent) {
+		stack = malloc(stack_size);
+		if (!stack)
+			return -1;
+		pid = clone(vfork_child_wait, stack + stack_size,
+			    CLONE_VM | CLONE_VFORK | CLONE_PARENT | SIGCHLD, t);
+	} else {
+		pid = vfork();
+		if (pid == 0)
+			vfork_child_wait(t);
+	}
+	if (pid < 0)
+		return -1;
+
+	/*
+	 * The child is gone. If it never told the test its pid the test gets
+	 * to know now. Stay around for the test to look at.
+	 */
+	close(t->ready[1]);
+	if (!t->clone_parent)
+		waitpid(pid, NULL, 0);
+	for (;;)
+		pause();
+	return 0;
+}
+
+static bool task_is_alive(pid_t pid)
+{
+	return waitpid(pid, NULL, WNOHANG) == 0;
+}
+
+/* Wait until @pid is the only process that is left in @cgroup. */
+static int cg_wait_for_last_proc(const char *cgroup, pid_t pid)
+{
+	char expected[32], buf[256];
+	int i;
+
+	snprintf(expected, sizeof(expected), "%d\n", pid);
+	for (i = 0; i < 100; i++) {
+		if (!cg_read(cgroup, "cgroup.procs", buf, sizeof(buf)) &&
+		    !strcmp(buf, expected))
+			return 0;
+		usleep(10000);
+	}
+	return -1;
+}
+
+static void kill_and_reap(pid_t pid)
+{
+	if (pid <= 0)
+		return;
+	kill(pid, SIGKILL);
+	waitpid(pid, NULL, 0);
+}
+
+/*
+ * memory.oom.group: a process with OOM_SCORE_ADJ_MIN in the cgroup has a
+ * vfork() child with oom_score_adj 0. When the cgroup is killed the child
+ * goes and the parent stays.
+ */
+static int test_memcg_oom_group_vfork(const char *root)
+{
+	struct vfork_test t = {
+		.ready		= { -1, -1 },
+		.child_adj	= "0",
+	};
+	pid_t parent = -1, child = -1;
+	int ret = KSFT_FAIL;
+	char *memcg;
+
+	memcg = cg_name(root, "memcg_test_0");
+	if (!memcg)
+		goto cleanup;
+
+	if (cg_create(memcg))
+		goto cleanup;
+
+	if (cg_write(memcg, "memory.max", "50M"))
+		goto cleanup;
+
+	if (cg_write(memcg, "memory.swap.max", "0"))
+		goto cleanup;
+
+	if (cg_write(memcg, "memory.oom.group", "1"))
+		goto cleanup;
+
+	if (pipe(t.ready))
+		goto cleanup;
+
+	parent = cg_run_nowait(memcg, vfork_parent_fn, &t);
+	if (parent < 0)
+		goto cleanup;
+	close(t.ready[1]);
+	t.ready[1] = -1;
+	if (read(t.ready[0], &child, sizeof(child)) != sizeof(child))
+		goto cleanup;
+
+	if (!cg_run(memcg, alloc_anon, (void *)MB(100)))
+		goto cleanup;
+
+	/* Everyone but the parent is gone. */
+	if (cg_wait_for_last_proc(memcg, parent))
+		goto cleanup;
+
+	if (!task_is_alive(parent))
+		goto cleanup;
+
+	ret = KSFT_PASS;
+
+cleanup:
+	kill_and_reap(parent);
+	if (t.ready[0] >= 0)
+		close(t.ready[0]);
+	if (t.ready[1] >= 0)
+		close(t.ready[1]);
+	if (memcg) {
+		cg_killall(memcg);
+		cg_test_proc_killed(memcg);
+		cg_destroy(memcg);
+	}
+	free(memcg);
+
+	return ret;
+}
+
+#ifdef POSIX_SPAWN_SETCGROUP
+/* Spawns a child into the cgroup that sleeps in a file action. */
+static int spawn_into_cgroup(int cgroup_fd, const char *fifo)
+{
+	char *argv[] = { "/dev/null", NULL };
+	posix_spawn_file_actions_t actions;
+	posix_spawnattr_t attr;
+	pid_t pid;
+
+	if (posix_spawn_file_actions_init(&actions) ||
+	    posix_spawn_file_actions_addopen(&actions, 0, fifo, O_RDONLY, 0) ||
+	    posix_spawnattr_init(&attr) ||
+	    posix_spawnattr_setflags(&attr, POSIX_SPAWN_SETCGROUP) ||
+	    posix_spawnattr_setcgroup_np(&attr, cgroup_fd))
+		return 2;
+
+	/* Returns when the child has exec'ed, which it can't, or is dead. */
+	if (posix_spawn(&pid, argv[0], &actions, &attr, argv, environ))
+		return 2;
+	return 0;
+}
+
+/*
+ * memory.oom.group: a process outside of the cgroup spawns a child into it
+ * with posix_spawn(), which is clone3() with CLONE_VM, CLONE_VFORK and
+ * CLONE_INTO_CGROUP. When the cgroup is killed the child goes and the
+ * process outside stays. The kill isn't counted in its cgroup.
+ */
+static int test_memcg_oom_group_spawn(const char *root)
+{
+	int ret = KSFT_FAIL, cgroup_fd = -1, status, i;
+	char dir[] = "/tmp/memcg_test.XXXXXX";
+	char *memcg = NULL, *outside = NULL;
+	pid_t spawner = -1;
+	char fifo[64];
+
+	if (!mkdtemp(dir))
+		return KSFT_SKIP;
+	snprintf(fifo, sizeof(fifo), "%s/fifo", dir);
+	if (mkfifo(fifo, 0600)) {
+		rmdir(dir);
+		return KSFT_SKIP;
+	}
+
+	memcg = cg_name(root, "memcg_test_0");
+	outside = cg_name(root, "memcg_test_1");
+	if (!memcg || !outside)
+		goto cleanup;
+
+	if (cg_create(memcg))
+		goto cleanup;
+
+	if (cg_create(outside))
+		goto cleanup;
+
+	if (cg_write(memcg, "memory.max", "50M"))
+		goto cleanup;
+
+	if (cg_write(memcg, "memory.swap.max", "0"))
+		goto cleanup;
+
+	if (cg_write(memcg, "memory.oom.group", "1"))
+		goto cleanup;
+
+	cgroup_fd = open(memcg, O_RDONLY | O_DIRECTORY | O_CLOEXEC);
+	if (cgroup_fd < 0)
+		goto cleanup;
+
+	spawner = fork();
+	if (spawner < 0)
+		goto cleanup;
+	if (spawner == 0) {
+		if (cg_enter_current(outside))
+			_exit(1);
+		_exit(spawn_into_cgroup(cgroup_fd, fifo));
+	}
+
+	/* The child shows up in the cgroup, or posix_spawn() failed. */
+	if (cg_wait_for_proc_count(memcg, 1)) {
+		if (waitpid(spawner, &status, WNOHANG) == spawner) {
+			spawner = -1;
+			if (WIFEXITED(status) && WEXITSTATUS(status) == 2)
+				ret = KSFT_SKIP;
+		}
+		goto cleanup;
+	}
+
+	if (!cg_run(memcg, alloc_anon, (void *)MB(100)))
+		goto cleanup;
+
+	if (cg_test_proc_killed(memcg))
+		goto cleanup;
+
+	/* posix_spawn() returns and the process outside exits by itself. */
+	for (i = 0; i < 100; i++) {
+		if (waitpid(spawner, &status, WNOHANG) == spawner)
+			break;
+		usleep(10000);
+	}
+	if (i == 100)
+		goto cleanup;
+	spawner = -1;
+	if (!WIFEXITED(status) || WEXITSTATUS(status))
+		goto cleanup;
+
+	/* The kill of the child is counted where the child was. */
+	if (cg_read_key_s64(outside, "memory.events", "oom_kill ") != 0)
+		goto cleanup;
+
+	ret = KSFT_PASS;
+
+cleanup:
+	if (memcg)
+		cg_killall(memcg);
+	kill_and_reap(spawner);
+	if (cgroup_fd >= 0)
+		close(cgroup_fd);
+	if (memcg) {
+		cg_test_proc_killed(memcg);
+		cg_destroy(memcg);
+	}
+	if (outside)
+		cg_destroy(outside);
+	free(memcg);
+	free(outside);
+	unlink(fifo);
+	rmdir(dir);
+
+	return ret;
+}
+#else
+static int test_memcg_oom_group_spawn(const char *root)
+{
+	return KSFT_SKIP;
+}
+#endif
+
+/*
+ * No memory.oom.group. A process with OOM_SCORE_ADJ_MIN and 20M of memory
+ * creates a child with CLONE_VM, CLONE_VFORK and CLONE_PARENT, so the parent
+ * of the child is not the process it borrowed the mm from. The child raises
+ * its oom_score_adj to 1000. The oom killer must not select it as that would
+ * kill the process with OOM_SCORE_ADJ_MIN.
+ */
+static int test_memcg_oom_vfork_clone_parent(const char *root)
+{
+	struct vfork_test t = {
+		.ready		= { -1, -1 },
+		.child_adj	= "1000",
+		.clone_parent	= true,
+		.size		= MB(20),
+	};
+	pid_t parent = -1, child = -1;
+	int ret = KSFT_FAIL;
+	char *memcg;
+
+	memcg = cg_name(root, "memcg_test_0");
+	if (!memcg)
+		goto cleanup;
+
+	if (cg_create(memcg))
+		goto cleanup;
+
+	if (cg_write(memcg, "memory.max", "50M"))
+		goto cleanup;
+
+	if (cg_write(memcg, "memory.swap.max", "0"))
+		goto cleanup;
+
+	if (pipe(t.ready))
+		goto cleanup;
+
+	parent = cg_run_nowait(memcg, vfork_parent_fn, &t);
+	if (parent < 0)
+		goto cleanup;
+	close(t.ready[1]);
+	t.ready[1] = -1;
+	if (read(t.ready[0], &child, sizeof(child)) != sizeof(child))
+		goto cleanup;
+
+	if (!cg_run(memcg, alloc_anon, (void *)MB(100)))
+		goto cleanup;
+
+	/* Whoever was killed before the allocating task has had its signal. */
+	usleep(200000);
+	if (!task_is_alive(parent) || !task_is_alive(child))
+		goto cleanup;
+
+	ret = KSFT_PASS;
+
+cleanup:
+	/* With CLONE_PARENT the child is ours to reap. */
+	kill_and_reap(child);
+	kill_and_reap(parent);
+	if (t.ready[0] >= 0)
+		close(t.ready[0]);
+	if (t.ready[1] >= 0)
+		close(t.ready[1]);
+	if (memcg) {
+		cg_killall(memcg);
+		cg_test_proc_killed(memcg);
+		cg_destroy(memcg);
+	}
+	free(memcg);
+
+	return ret;
+}
+
+static int read_event(int inotify_fd, int expected_event, int expected_wd)
+{
+	struct inotify_event event;
+	ssize_t len = 0;
+
+	len = read(inotify_fd, &event, sizeof(event));
+	if (len < (ssize_t)sizeof(event))
+		return -1;
+
+	if (event.mask != expected_event || event.wd != expected_wd) {
+		fprintf(stderr,
+			"event does not match expected values: mask %d (expected %d) wd %d (expected %d)\n",
+			event.mask, expected_event, event.wd, expected_wd);
+		return -1;
+	}
+
+	return 0;
+}
+
+static int test_memcg_inotify_delete_file(const char *root)
+{
+	int ret = KSFT_FAIL;
+	char *memcg = NULL, *events = NULL;
+	int fd = -1, wd;
+
+	memcg = cg_name(root, "memcg_test_0");
+
+	if (!memcg)
+		goto cleanup;
+
+	if (cg_create(memcg))
+		goto cleanup;
+
+	fd = inotify_init1(0);
+	if (fd == -1)
+		goto cleanup;
+
+	events = cg_control(memcg, "memory.events");
+	if (!events)
+		goto cleanup;
+
+	wd = inotify_add_watch(fd, events, IN_DELETE_SELF);
+	if (wd == -1)
+		goto cleanup;
+
+	if (cg_destroy(memcg))
+		goto cleanup;
+	free(memcg);
+	memcg = NULL;
+
+	if (read_event(fd, IN_DELETE_SELF, wd))
+		goto cleanup;
+
+	if (read_event(fd, IN_IGNORED, wd))
+		goto cleanup;
+
+	ret = KSFT_PASS;
+
+cleanup:
+	if (fd >= 0)
+		close(fd);
+	if (memcg)
+		cg_destroy(memcg);
+	free(events);
+	free(memcg);
+
+	return ret;
+}
+
+static int test_memcg_inotify_delete_dir(const char *root)
+{
+	int ret = KSFT_FAIL;
+	char *memcg = NULL;
+	int fd = -1, wd;
+
+	memcg = cg_name(root, "memcg_test_0");
+
+	if (!memcg)
+		goto cleanup;
+
+	if (cg_create(memcg))
+		goto cleanup;
+
+	fd = inotify_init1(0);
+	if (fd == -1)
+		goto cleanup;
+
+	wd = inotify_add_watch(fd, memcg, IN_DELETE_SELF);
+	if (wd == -1)
+		goto cleanup;
+
+	if (cg_destroy(memcg))
+		goto cleanup;
+	free(memcg);
+	memcg = NULL;
+
+	if (read_event(fd, IN_DELETE_SELF, wd))
+		goto cleanup;
+
+	if (read_event(fd, IN_IGNORED, wd))
+		goto cleanup;
+
+	ret = KSFT_PASS;
+
+cleanup:
+	if (fd >= 0)
+		close(fd);
 	if (memcg)
 		cg_destroy(memcg);
 	free(memcg);
@@ -1644,14 +2223,24 @@ struct memcg_test {
 	T(test_memcg_oom_group_leaf_events),
 	T(test_memcg_oom_group_parent_events),
 	T(test_memcg_oom_group_score_events),
+	T(test_memcg_oom_group_vfork),
+	T(test_memcg_oom_group_spawn),
+	T(test_memcg_oom_vfork_clone_parent),
+	T(test_memcg_inotify_delete_file),
+	T(test_memcg_inotify_delete_dir),
 };
 #undef T
 
 int main(int argc, char **argv)
 {
 	char root[PATH_MAX];
-	int i, proc_status, ret = EXIT_SUCCESS;
+	int i, proc_status;
 
+	page_size = sysconf(_SC_PAGE_SIZE);
+	if (page_size <= 0)
+		page_size = BUF_SIZE;
+
+	ksft_print_header();
 	if (cg_find_unified_root(root, sizeof(root), NULL))
 		ksft_exit_skip("cgroup v2 isn't mounted\n");
 
@@ -1676,6 +2265,7 @@ int main(int argc, char **argv)
 		ksft_exit_skip("Failed to query cgroup mount option\n");
 	has_localevents = proc_status;
 
+	ksft_set_plan(ARRAY_SIZE(tests));
 	for (i = 0; i < ARRAY_SIZE(tests); i++) {
 		switch (tests[i].fn(root)) {
 		case KSFT_PASS:
@@ -1685,11 +2275,10 @@ int main(int argc, char **argv)
 			ksft_test_result_skip("%s\n", tests[i].name);
 			break;
 		default:
-			ret = EXIT_FAILURE;
 			ksft_test_result_fail("%s\n", tests[i].name);
 			break;
 		}
 	}
 
-	return ret;
+	ksft_finished();
 }

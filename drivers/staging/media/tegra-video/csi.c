@@ -12,6 +12,7 @@
 #include <linux/of_graph.h>
 #include <linux/platform_device.h>
 #include <linux/pm_runtime.h>
+#include <linux/tegra-mipi-cal.h>
 
 #include <media/v4l2-fwnode.h>
 
@@ -19,17 +20,6 @@
 #include "video.h"
 
 #define MHZ			1000000
-
-static inline struct tegra_csi *
-host1x_client_to_csi(struct host1x_client *client)
-{
-	return container_of(client, struct tegra_csi, client);
-}
-
-static inline struct tegra_csi_channel *to_csi_chan(struct v4l2_subdev *subdev)
-{
-	return container_of(subdev, struct tegra_csi_channel, subdev);
-}
 
 /*
  * CSI is a separate subdevice which has 6 source pads to generate
@@ -121,7 +111,6 @@ static void csi_chan_update_blank_intervals(struct tegra_csi_channel *csi_chan,
 	if (index >= 0) {
 		csi_chan->h_blank = frmrate[index].h_blank;
 		csi_chan->v_blank = frmrate[index].v_blank;
-		csi_chan->framerate = frmrate[index].framerate;
 	}
 }
 
@@ -180,6 +169,7 @@ static int csi_enum_frameintervals(struct v4l2_subdev *subdev,
 }
 
 static int csi_set_format(struct v4l2_subdev *subdev,
+			  const struct v4l2_subdev_client_info *ci,
 			  struct v4l2_subdev_state *sd_state,
 			  struct v4l2_subdev_format *fmt)
 {
@@ -187,6 +177,9 @@ static int csi_set_format(struct v4l2_subdev *subdev,
 	struct v4l2_mbus_framefmt *format = &fmt->format;
 	const struct v4l2_frmsize_discrete *sizes;
 	unsigned int i;
+	const struct tpg_framerate *frmrate;
+	struct v4l2_fract *interval;
+	int index;
 
 	if (!IS_ENABLED(CONFIG_VIDEO_TEGRA_TPG))
 		return -ENOIOCTLCMD;
@@ -208,6 +201,16 @@ static int csi_set_format(struct v4l2_subdev *subdev,
 	format->code = tegra_csi_tpg_fmts[i].code;
 	format->field = V4L2_FIELD_NONE;
 
+	/* keep the frame interval in sync with the format */
+	frmrate = csi_chan->csi->soc->tpg_frmrate_table;
+	index = csi_get_frmrate_table_index(csi_chan->csi, format->code,
+					    format->width, format->height);
+	if (index >= 0) {
+		interval = v4l2_subdev_state_get_interval(sd_state, fmt->pad);
+		interval->numerator = 1;
+		interval->denominator = frmrate[index].framerate;
+	}
+
 	if (fmt->which == V4L2_SUBDEV_FORMAT_TRY)
 		return 0;
 
@@ -226,20 +229,53 @@ static int tegra_csi_get_frame_interval(struct v4l2_subdev *subdev,
 					struct v4l2_subdev_state *sd_state,
 					struct v4l2_subdev_frame_interval *vfi)
 {
-	struct tegra_csi_channel *csi_chan = to_csi_chan(subdev);
-
 	if (!IS_ENABLED(CONFIG_VIDEO_TEGRA_TPG))
 		return -ENOIOCTLCMD;
 
-	/*
-	 * FIXME: Implement support for V4L2_SUBDEV_FORMAT_TRY, using the V4L2
-	 * subdev active state API.
-	 */
-	if (vfi->which != V4L2_SUBDEV_FORMAT_ACTIVE)
+	if (vfi->pad >= subdev->entity.num_pads)
 		return -EINVAL;
 
-	vfi->interval.numerator = 1;
-	vfi->interval.denominator = csi_chan->framerate;
+	vfi->interval = *v4l2_subdev_state_get_interval(sd_state, vfi->pad);
+
+	return 0;
+}
+
+static int tegra_csi_set_frame_interval(struct v4l2_subdev *subdev,
+					struct v4l2_subdev_state *sd_state,
+					struct v4l2_subdev_frame_interval *vfi)
+{
+	if (!IS_ENABLED(CONFIG_VIDEO_TEGRA_TPG))
+		return -ENOIOCTLCMD;
+
+	if (vfi->pad >= subdev->entity.num_pads)
+		return -EINVAL;
+
+	*v4l2_subdev_state_get_interval(sd_state, vfi->pad) = vfi->interval;
+
+	return 0;
+}
+
+static int csi_init_state(struct v4l2_subdev *sd,
+			  struct v4l2_subdev_state *state)
+{
+	struct tegra_csi_channel *csi_chan = to_csi_chan(sd);
+	const struct tpg_framerate *frmrate;
+	struct v4l2_fract *interval;
+	unsigned int i;
+	int index;
+
+	frmrate = csi_chan->csi->soc->tpg_frmrate_table;
+	index = csi_get_frmrate_table_index(csi_chan->csi,
+					    csi_chan->format.code,
+					    csi_chan->format.width,
+					    csi_chan->format.height);
+
+	for (i = 0; i < sd->entity.num_pads; i++) {
+		interval = v4l2_subdev_state_get_interval(state, i);
+		interval->numerator = 1;
+		interval->denominator =
+			index >= 0 ? frmrate[index].framerate : 0;
+	}
 
 	return 0;
 }
@@ -447,13 +483,33 @@ static const struct v4l2_subdev_pad_ops tegra_csi_pad_ops = {
 	.get_fmt		= csi_get_format,
 	.set_fmt		= csi_set_format,
 	.get_frame_interval	= tegra_csi_get_frame_interval,
-	.set_frame_interval	= tegra_csi_get_frame_interval,
+	.set_frame_interval	= tegra_csi_set_frame_interval,
 };
 
 static const struct v4l2_subdev_ops tegra_csi_ops = {
 	.video  = &tegra_csi_video_ops,
 	.pad    = &tegra_csi_pad_ops,
 };
+
+static const struct v4l2_subdev_internal_ops tegra_csi_internal_ops = {
+	.init_state = csi_init_state,
+};
+
+struct v4l2_subdev *tegra_channel_get_remote_csi_subdev(struct tegra_vi_channel *chan)
+{
+	struct media_pad *pad;
+	struct v4l2_subdev *subdev;
+
+	pad = media_pad_remote_pad_first(&chan->pad);
+	if (!pad)
+		return NULL;
+
+	subdev = media_entity_to_v4l2_subdev(pad->entity);
+	if (!subdev)
+		return NULL;
+
+	return subdev->ops == &tegra_csi_ops ? subdev : NULL;
+}
 
 static int tegra_csi_channel_alloc(struct tegra_csi *csi,
 				   struct device_node *node,
@@ -463,7 +519,7 @@ static int tegra_csi_channel_alloc(struct tegra_csi *csi,
 	struct tegra_csi_channel *chan;
 	int ret = 0, i;
 
-	chan = kzalloc(sizeof(*chan), GFP_KERNEL);
+	chan = kzalloc_obj(*chan);
 	if (!chan)
 		return -ENOMEM;
 
@@ -635,6 +691,16 @@ static int tegra_csi_channel_init(struct tegra_csi_channel *chan)
 		return ret;
 	}
 
+	subdev->internal_ops = &tegra_csi_internal_ops;
+	ret = v4l2_subdev_init_finalize(subdev);
+	if (ret < 0) {
+		dev_err(csi->dev,
+			"failed to initialize subdev state: %d\n", ret);
+		media_entity_cleanup(&subdev->entity);
+		subdev->dev = NULL;
+		return ret;
+	}
+
 	if (!IS_ENABLED(CONFIG_VIDEO_TEGRA_TPG)) {
 		ret = v4l2_async_register_subdev(subdev);
 		if (ret < 0) {
@@ -689,6 +755,7 @@ static void tegra_csi_channels_cleanup(struct tegra_csi *csi)
 		if (subdev->dev) {
 			if (!IS_ENABLED(CONFIG_VIDEO_TEGRA_TPG))
 				v4l2_async_unregister_subdev(subdev);
+			v4l2_subdev_cleanup(subdev);
 			media_entity_cleanup(&subdev->entity);
 		}
 
@@ -704,6 +771,8 @@ static int __maybe_unused csi_runtime_suspend(struct device *dev)
 
 	clk_bulk_disable_unprepare(csi->soc->num_clks, csi->clks);
 
+	regulator_disable(csi->vdd);
+
 	return 0;
 }
 
@@ -712,13 +781,23 @@ static int __maybe_unused csi_runtime_resume(struct device *dev)
 	struct tegra_csi *csi = dev_get_drvdata(dev);
 	int ret;
 
-	ret = clk_bulk_prepare_enable(csi->soc->num_clks, csi->clks);
-	if (ret < 0) {
-		dev_err(csi->dev, "failed to enable clocks: %d\n", ret);
+	ret = regulator_enable(csi->vdd);
+	if (ret) {
+		dev_err(dev, "failed to enable VDD supply: %d\n", ret);
 		return ret;
 	}
 
+	ret = clk_bulk_prepare_enable(csi->soc->num_clks, csi->clks);
+	if (ret < 0) {
+		dev_err(csi->dev, "failed to enable clocks: %d\n", ret);
+		goto disable_vdd;
+	}
+
 	return 0;
+
+disable_vdd:
+	regulator_disable(csi->vdd);
+	return ret;
 }
 
 static int tegra_csi_init(struct host1x_client *client)
@@ -772,7 +851,7 @@ static int tegra_csi_probe(struct platform_device *pdev)
 	unsigned int i;
 	int ret;
 
-	csi = devm_kzalloc(&pdev->dev, sizeof(*csi), GFP_KERNEL);
+	csi = devm_kzalloc_obj(&pdev->dev, *csi);
 	if (!csi)
 		return -ENOMEM;
 
@@ -782,8 +861,8 @@ static int tegra_csi_probe(struct platform_device *pdev)
 
 	csi->soc = of_device_get_match_data(&pdev->dev);
 
-	csi->clks = devm_kcalloc(&pdev->dev, csi->soc->num_clks,
-				 sizeof(*csi->clks), GFP_KERNEL);
+	csi->clks = devm_kzalloc_objs(&pdev->dev, *csi->clks,
+				      csi->soc->num_clks);
 	if (!csi->clks)
 		return -ENOMEM;
 
@@ -791,10 +870,13 @@ static int tegra_csi_probe(struct platform_device *pdev)
 		csi->clks[i].id = csi->soc->clk_names[i];
 
 	ret = devm_clk_bulk_get(&pdev->dev, csi->soc->num_clks, csi->clks);
-	if (ret) {
-		dev_err(&pdev->dev, "failed to get the clocks: %d\n", ret);
-		return ret;
-	}
+	if (ret)
+		return dev_err_probe(&pdev->dev, ret, "failed to get the clocks\n");
+
+	csi->vdd = devm_regulator_get(&pdev->dev, "avdd-dsi-csi");
+	if (IS_ERR(csi->vdd))
+		return dev_err_probe(&pdev->dev, PTR_ERR(csi->vdd),
+				     "failed to get VDD supply");
 
 	if (!pdev->dev.pm_domain) {
 		ret = -ENOENT;
@@ -804,6 +886,17 @@ static int tegra_csi_probe(struct platform_device *pdev)
 
 	csi->dev = &pdev->dev;
 	csi->ops = csi->soc->ops;
+
+	if (csi->soc->mipi_ops) {
+		ret = devm_tegra_mipi_add_provider(&pdev->dev, pdev->dev.of_node,
+						   csi->soc->mipi_ops);
+		if (ret)
+			return dev_err_probe(&pdev->dev, ret,
+					     "failed to add MIPI calibration operations\n");
+	}
+
+	mutex_init(&csi->mipi_lock);
+
 	platform_set_drvdata(pdev, csi);
 	pm_runtime_enable(&pdev->dev);
 
@@ -835,11 +928,13 @@ static void tegra_csi_remove(struct platform_device *pdev)
 	pm_runtime_disable(&pdev->dev);
 }
 
-#if defined(CONFIG_ARCH_TEGRA_210_SOC)
-extern const struct tegra_csi_soc tegra210_csi_soc;
-#endif
-
 static const struct of_device_id tegra_csi_of_id_table[] = {
+#if defined(CONFIG_ARCH_TEGRA_2x_SOC)
+	{ .compatible = "nvidia,tegra20-csi", .data = &tegra20_csi_soc },
+#endif
+#if defined(CONFIG_ARCH_TEGRA_3x_SOC)
+	{ .compatible = "nvidia,tegra30-csi", .data = &tegra30_csi_soc },
+#endif
 #if defined(CONFIG_ARCH_TEGRA_210_SOC)
 	{ .compatible = "nvidia,tegra210-csi", .data = &tegra210_csi_soc },
 #endif

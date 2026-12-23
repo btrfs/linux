@@ -48,7 +48,7 @@ static void line6_midi_transmit(struct snd_rawmidi_substream *substream)
 			   LINE6_FALLBACK_MAXPACKETSIZE);
 		done = snd_rawmidi_transmit_peek(substream, chunk, req);
 
-		if (done == 0)
+		if (done <= 0)
 			break;
 
 		line6_midibuf_write(mb, chunk, done);
@@ -264,7 +264,7 @@ int line6_init_midi(struct usb_line6 *line6)
 	if (err < 0)
 		return err;
 
-	line6midi = kzalloc(sizeof(struct snd_line6_midi), GFP_KERNEL);
+	line6midi = kzalloc_obj(struct snd_line6_midi);
 	if (!line6midi)
 		return -ENOMEM;
 

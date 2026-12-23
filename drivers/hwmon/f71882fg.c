@@ -51,6 +51,7 @@
 #define SIO_F81866_ID		0x1010	/* Chipset ID */
 #define SIO_F71858AD_ID		0x0903	/* Chipset ID */
 #define SIO_F81966_ID		0x1502	/* Chipset ID */
+#define SIO_F81968_ID		0x1806	/* Chipset ID */
 
 #define REGION_LENGTH		8
 #define ADDR_REG_OFFSET		5
@@ -250,8 +251,8 @@ struct f71882fg_data {
 	int temp_start;			/* temp numbering start (0 or 1) */
 	bool valid;			/* true if following fields are valid */
 	char auto_point_temp_signed;
-	unsigned long last_updated;	/* In jiffies */
-	unsigned long last_limits;	/* In jiffies */
+	u64 last_updated;		/* In jiffies */
+	u64 last_limits;		/* In jiffies */
 
 	/* Register Values */
 	u8	in[F71882FG_MAX_INS];
@@ -345,8 +346,8 @@ static struct f71882fg_data *f71882fg_update_device(struct device *dev)
 	mutex_lock(&data->update_lock);
 
 	/* Update once every 60 seconds */
-	if (time_after(jiffies, data->last_limits + 60 * HZ) ||
-			!data->valid) {
+	if (time_after64(get_jiffies_64(), data->last_limits + 60 * HZ) ||
+	    !data->valid) {
 		if (f71882fg_has_in1_alarm[data->type]) {
 			if (data->type == f81866a) {
 				data->in1_max =
@@ -449,11 +450,12 @@ static struct f71882fg_data *f71882fg_update_device(struct device *dev)
 				break;
 			}
 		}
-		data->last_limits = jiffies;
+		data->last_limits = get_jiffies_64();
 	}
 
 	/* Update every second */
-	if (time_after(jiffies, data->last_updated + HZ) || !data->valid) {
+	if (time_after64(get_jiffies_64(), data->last_updated + HZ) ||
+	    !data->valid) {
 		data->temp_status = f71882fg_read8(data,
 						F71882FG_REG_TEMP_STATUS);
 		data->temp_diode_open = f71882fg_read8(data,
@@ -501,7 +503,7 @@ static struct f71882fg_data *f71882fg_update_device(struct device *dev)
 				data->in[nr] = f71882fg_read8(data,
 							F71882FG_REG_IN(nr));
 
-		data->last_updated = jiffies;
+		data->last_updated = get_jiffies_64();
 		data->valid = true;
 	}
 
@@ -2345,8 +2347,7 @@ static int f71882fg_probe(struct platform_device *pdev)
 	int size;
 	u8 start_reg, reg;
 
-	data = devm_kzalloc(&pdev->dev, sizeof(struct f71882fg_data),
-			    GFP_KERNEL);
+	data = devm_kzalloc_obj(&pdev->dev, struct f71882fg_data);
 	if (!data)
 		return -ENOMEM;
 
@@ -2570,6 +2571,7 @@ static int __init f71882fg_find(int sioaddr, struct f71882fg_sio_data *sio_data)
 		break;
 	case SIO_F81866_ID:
 	case SIO_F81966_ID:
+	case SIO_F81968_ID:
 		sio_data->type = f81866a;
 		break;
 	default:
@@ -2599,9 +2601,9 @@ static int __init f71882fg_find(int sioaddr, struct f71882fg_sio_data *sio_data)
 	address &= ~(REGION_LENGTH - 1);	/* Ignore 3 LSB */
 
 	err = address;
-	pr_info("Found %s chip at %#x, revision %d\n",
+	pr_info("Found %s chip at %#x, revision %d, devid: %04x\n",
 		f71882fg_names[sio_data->type],	(unsigned int)address,
-		(int)superio_inb(sioaddr, SIO_REG_DEVREV));
+		(int)superio_inb(sioaddr, SIO_REG_DEVREV), devid);
 exit:
 	superio_exit(sioaddr);
 	return err;

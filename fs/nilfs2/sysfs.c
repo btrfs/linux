@@ -78,13 +78,17 @@ static int nilfs_sysfs_create_##name##_group(struct the_nilfs *nilfs) \
 	init_completion(kobj_unregister); \
 	err = kobject_init_and_add(kobj, &nilfs_##name##_ktype, parent, \
 				    #name); \
-	if (err) \
+	if (err) { \
 		kobject_put(kobj); \
+		wait_for_completion(kobj_unregister); \
+	} \
 	return err; \
 } \
 static void nilfs_sysfs_delete_##name##_group(struct the_nilfs *nilfs) \
 { \
 	kobject_put(&nilfs->ns_##parent_name##_subgroups->sg_##name##_kobj); \
+	wait_for_completion(&nilfs->ns_##parent_name##_subgroups-> \
+			    sg_##name##_kobj_unregister); \
 }
 
 /************************************************************************
@@ -195,8 +199,10 @@ int nilfs_sysfs_create_snapshot_group(struct nilfs_root *root)
 					    "%llu", root->cno);
 	}
 
-	if (err)
+	if (err) {
 		kobject_put(&root->snapshot_kobj);
+		wait_for_completion(&root->snapshot_kobj_unregister);
+	}
 
 	return err;
 }
@@ -204,6 +210,7 @@ int nilfs_sysfs_create_snapshot_group(struct nilfs_root *root)
 void nilfs_sysfs_delete_snapshot_group(struct nilfs_root *root)
 {
 	kobject_put(&root->snapshot_kobj);
+	wait_for_completion(&root->snapshot_kobj_unregister);
 }
 
 /************************************************************************
@@ -1052,6 +1059,7 @@ delete_mounted_snapshots_group:
 
 cleanup_dev_kobject:
 	kobject_put(&nilfs->ns_dev_kobj);
+	wait_for_completion(&nilfs->ns_dev_kobj_unregister);
 	kfree(nilfs->ns_dev_subgroups);
 
 failed_create_device_group:
@@ -1067,6 +1075,7 @@ void nilfs_sysfs_delete_device_group(struct the_nilfs *nilfs)
 	nilfs_sysfs_delete_segctor_group(nilfs);
 	kobject_del(&nilfs->ns_dev_kobj);
 	kobject_put(&nilfs->ns_dev_kobj);
+	wait_for_completion(&nilfs->ns_dev_kobj_unregister);
 	kfree(nilfs->ns_dev_subgroups);
 }
 

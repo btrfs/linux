@@ -1,13 +1,20 @@
 // SPDX-License-Identifier: GPL-2.0-only
 /*
- * fs/crypto/hooks.c
- *
  * Encryption hooks for higher-level filesystem operations.
  */
 
 #include <linux/export.h>
 
 #include "fscrypt_private.h"
+
+/*
+ * For encrypted symlinks, the ciphertext length is stored at the beginning
+ * of the string in little-endian format.
+ */
+struct fscrypt_symlink_data {
+	__le16 len;
+	char encrypted_path[];
+} __packed;
 
 /**
  * fscrypt_file_open() - prepare to open a possibly-encrypted regular file
@@ -62,7 +69,7 @@ int fscrypt_file_open(struct inode *inode, struct file *filp)
 	dentry_parent = dget_parent(dentry);
 	if (!fscrypt_has_permitted_context(d_inode(dentry_parent), inode)) {
 		fscrypt_warn(inode,
-			     "Inconsistent encryption context (parent directory: %lu)",
+			     "Inconsistent encryption context (parent directory: %llu)",
 			     d_inode(dentry_parent)->i_ino);
 		err = -EPERM;
 	}
@@ -271,6 +278,8 @@ int fscrypt_prepare_symlink(struct inode *dir, const char *target,
 	 * counting it (even though it is meaningless for ciphertext) is simpler
 	 * for now since filesystems will assume it is there and subtract it.
 	 */
+	if (max_len <= sizeof(struct fscrypt_symlink_data) + 1)
+		return -ENAMETOOLONG;
 	if (!__fscrypt_fname_encrypted_size(policy, len,
 					    max_len - sizeof(struct fscrypt_symlink_data) - 1,
 					    &disk_link->len))

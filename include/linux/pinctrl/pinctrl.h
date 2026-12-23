@@ -16,6 +16,7 @@
 
 struct device;
 struct device_node;
+struct fwnode_handle;
 struct gpio_chip;
 struct module;
 struct seq_file;
@@ -143,6 +144,9 @@ struct pinctrl_ops {
  *	the hardware description
  * @custom_conf_items: Information how to print @params in debugfs, must be
  *	the same size as the @custom_params, i.e. @num_custom_params
+ * @fwnode: Optional firmware node for the pin controller. If unset,
+ *	the core falls back to the firmware node of the parent device.
+ *	The core acquires its own reference to the node.
  * @link_consumers: If true create a device link between pinctrl and its
  *	consumers (i.e. the devices requesting pin control states). This is
  *	sometimes necessary to ascertain the right suspend/resume order for
@@ -161,6 +165,7 @@ struct pinctrl_desc {
 	const struct pinconf_generic_params *custom_params;
 	const struct pin_config_item *custom_conf_items;
 #endif
+	struct fwnode_handle *fwnode;
 	bool link_consumers;
 };
 
@@ -186,9 +191,6 @@ extern int devm_pinctrl_register_and_init(struct device *dev,
 extern struct pinctrl_dev *devm_pinctrl_register(struct device *dev,
 				const struct pinctrl_desc *pctldesc,
 				void *driver_data);
-
-extern void devm_pinctrl_unregister(struct device *dev,
-				struct pinctrl_dev *pctldev);
 
 extern void pinctrl_add_gpio_range(struct pinctrl_dev *pctldev,
 				struct pinctrl_gpio_range *range);

@@ -181,8 +181,7 @@ static int tps65218_gpio_probe(struct platform_device *pdev)
 	struct tps65218 *tps65218 = dev_get_drvdata(pdev->dev.parent);
 	struct tps65218_gpio *tps65218_gpio;
 
-	tps65218_gpio = devm_kzalloc(&pdev->dev, sizeof(*tps65218_gpio),
-				     GFP_KERNEL);
+	tps65218_gpio = devm_kzalloc_obj(&pdev->dev, *tps65218_gpio);
 	if (!tps65218_gpio)
 		return -ENOMEM;
 
@@ -196,12 +195,12 @@ static int tps65218_gpio_probe(struct platform_device *pdev)
 
 static const struct of_device_id tps65218_dt_match[] = {
 	{ .compatible = "ti,tps65218-gpio" },
-	{  }
+	{ }
 };
 MODULE_DEVICE_TABLE(of, tps65218_dt_match);
 
 static const struct platform_device_id tps65218_gpio_id_table[] = {
-	{ "tps65218-gpio", },
+	{ .name = "tps65218-gpio" },
 	{ /* sentinel */ }
 };
 MODULE_DEVICE_TABLE(platform, tps65218_gpio_id_table);

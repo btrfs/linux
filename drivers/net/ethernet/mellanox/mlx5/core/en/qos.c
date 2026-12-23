@@ -87,8 +87,8 @@ int mlx5e_open_qos_sq(struct mlx5e_priv *priv, struct mlx5e_channels *chs,
 	if (!priv->htb_qos_sq_stats) {
 		struct mlx5e_sq_stats **stats_list;
 
-		stats_list = kvcalloc(mlx5e_qos_max_leaf_nodes(priv->mdev),
-				      sizeof(*stats_list), GFP_KERNEL);
+		stats_list = kvzalloc_objs(*stats_list,
+					   mlx5e_qos_max_leaf_nodes(priv->mdev));
 		if (!stats_list)
 			return -ENOMEM;
 
@@ -98,7 +98,7 @@ int mlx5e_open_qos_sq(struct mlx5e_priv *priv, struct mlx5e_channels *chs,
 	if (!priv->htb_qos_sq_stats[node_qid]) {
 		struct mlx5e_sq_stats *stats;
 
-		stats = kzalloc(sizeof(*stats), GFP_KERNEL);
+		stats = kzalloc_obj(*stats);
 		if (!stats)
 			return -ENOMEM;
 
@@ -114,7 +114,7 @@ int mlx5e_open_qos_sq(struct mlx5e_priv *priv, struct mlx5e_channels *chs,
 	c = chs->c[ix];
 
 	qos_sqs = mlx5e_state_dereference(priv, c->qos_sqs);
-	sq = kzalloc(sizeof(*sq), GFP_KERNEL);
+	sq = kzalloc_obj(*sq);
 
 	if (!sq)
 		return -ENOMEM;
@@ -233,7 +233,7 @@ void mlx5e_close_qos_sq(struct mlx5e_priv *priv, u16 qid)
 	kfree(sq);
 }
 
-void mlx5e_qos_close_queues(struct mlx5e_channel *c)
+void mlx5e_qos_close_queues(struct mlx5e_channel *c, bool sync_needed)
 {
 	struct mlx5e_txqsq __rcu **qos_sqs;
 	int i;
@@ -241,7 +241,8 @@ void mlx5e_qos_close_queues(struct mlx5e_channel *c)
 	qos_sqs = rcu_replace_pointer(c->qos_sqs, NULL, lockdep_is_held(&c->priv->state_lock));
 	if (!qos_sqs)
 		return;
-	synchronize_rcu(); /* Sync with NAPI. */
+	if (sync_needed)
+		synchronize_rcu(); /* Sync with NAPI. */
 
 	for (i = 0; i < c->qos_sqs_size; i++) {
 		struct mlx5e_txqsq *sq;
@@ -263,7 +264,7 @@ void mlx5e_qos_close_all_queues(struct mlx5e_channels *chs)
 	int i;
 
 	for (i = 0; i < chs->num; i++)
-		mlx5e_qos_close_queues(chs->c[i]);
+		mlx5e_qos_close_queues(chs->c[i], true);
 }
 
 int mlx5e_qos_alloc_queues(struct mlx5e_priv *priv, struct mlx5e_channels *chs)
@@ -276,7 +277,7 @@ int mlx5e_qos_alloc_queues(struct mlx5e_priv *priv, struct mlx5e_channels *chs)
 	for (i = 0; i < chs->num; i++) {
 		struct mlx5e_txqsq **sqs;
 
-		sqs = kvcalloc(qos_sqs_size, sizeof(struct mlx5e_txqsq *), GFP_KERNEL);
+		sqs = kvzalloc_objs(struct mlx5e_txqsq *, qos_sqs_size);
 		if (!sqs)
 			goto err_free;
 
@@ -326,11 +327,10 @@ void mlx5e_qos_activate_queues(struct mlx5e_priv *priv)
 	mlx5e_htb_enumerate_leaves(priv->htb, mlx5e_activate_qos_sq, priv);
 }
 
-void mlx5e_qos_deactivate_queues(struct mlx5e_channel *c)
+void mlx5e_qos_deactivate_queues_pre_sync(struct mlx5e_channel *c)
 {
 	struct mlx5e_params *params = &c->priv->channels.params;
 	struct mlx5e_txqsq __rcu **qos_sqs;
-	u16 txq_ix;
 	int i;
 
 	qos_sqs = mlx5e_state_dereference(c->priv, c->qos_sqs);
@@ -346,7 +346,30 @@ void mlx5e_qos_deactivate_queues(struct mlx5e_channel *c)
 			continue;
 
 		qos_dbg(c->mdev, "Deactivate QoS SQ qid %u\n", qid);
-		mlx5e_deactivate_txqsq(sq);
+		mlx5e_deactivate_txqsq_pre_sync(sq);
+	}
+}
+
+void mlx5e_qos_deactivate_queues_post_sync(struct mlx5e_channel *c)
+{
+	struct mlx5e_params *params = &c->priv->channels.params;
+	struct mlx5e_txqsq __rcu **qos_sqs;
+	int i;
+
+	qos_sqs = mlx5e_state_dereference(c->priv, c->qos_sqs);
+	if (!qos_sqs)
+		return;
+
+	for (i = 0; i < c->qos_sqs_size; i++) {
+		u16 qid = params->num_channels * i + c->ix;
+		struct mlx5e_txqsq *sq;
+		u16 txq_ix;
+
+		sq = mlx5e_state_dereference(c->priv, qos_sqs[i]);
+		if (!sq)
+			continue;
+
+		mlx5e_deactivate_txqsq_post_sync(sq);
 
 		txq_ix = mlx5e_qid_from_qos(&c->priv->channels, qid);
 
@@ -361,7 +384,12 @@ void mlx5e_qos_deactivate_all_queues(struct mlx5e_channels *chs)
 	int i;
 
 	for (i = 0; i < chs->num; i++)
-		mlx5e_qos_deactivate_queues(chs->c[i]);
+		mlx5e_qos_deactivate_queues_pre_sync(chs->c[i]);
+
+	synchronize_net();
+
+	for (i = 0; i < chs->num; i++)
+		mlx5e_qos_deactivate_queues_post_sync(chs->c[i]);
 }
 
 void mlx5e_reactivate_qos_sq(struct mlx5e_priv *priv, u16 qid, struct netdev_queue *txq)
@@ -460,7 +488,7 @@ struct mlx5e_mqprio_rl {
 
 struct mlx5e_mqprio_rl *mlx5e_mqprio_rl_alloc(void)
 {
-	return kvzalloc(sizeof(struct mlx5e_mqprio_rl), GFP_KERNEL);
+	return kvzalloc_obj(struct mlx5e_mqprio_rl);
 }
 
 void mlx5e_mqprio_rl_free(struct mlx5e_mqprio_rl *rl)
@@ -483,7 +511,7 @@ int mlx5e_mqprio_rl_init(struct mlx5e_mqprio_rl *rl, struct mlx5_core_dev *mdev,
 
 	rl->mdev = mdev;
 	rl->num_tc = num_tc;
-	rl->leaves_id = kvcalloc(num_tc, sizeof(*rl->leaves_id), GFP_KERNEL);
+	rl->leaves_id = kvzalloc_objs(*rl->leaves_id, num_tc);
 	if (!rl->leaves_id)
 		return -ENOMEM;
 

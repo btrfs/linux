@@ -7,11 +7,12 @@
 #ifndef __ASM_BARRIER_H
 #define __ASM_BARRIER_H
 
-#ifndef __ASSEMBLY__
+#ifndef __ASSEMBLER__
 
 #include <linux/kasan-checks.h>
 
 #include <asm/alternative-macros.h>
+#include <asm/vdso/processor.h>
 
 #define __nops(n)	".rept	" #n "\nnop\n.endr\n"
 #define nops(n)		asm volatile(__nops(n))
@@ -103,6 +104,45 @@ static inline unsigned long array_index_mask_nospec(unsigned long idx,
 	csdb();
 	return mask;
 }
+
+/* The compat vDSO includes this header, and clang rejects "rZ" for AArch32 */
+#ifdef __aarch64__
+/* See ternary_nospec() */
+#define __ternary_nospec __ternary_nospec
+static __always_inline unsigned long __ternary_nospec(unsigned long cond,
+		unsigned long a, unsigned long b)
+{
+	unsigned long res;
+
+	asm volatile(
+	"	cmp	%1, #0\n"
+	"	csel	%0, %x2, %x3, ne\n"
+	: "=r" (res)
+	: "r" (cond), "rZ" (a), "rZ" (b)
+	: "cc");
+
+	csdb();
+	return res;
+}
+
+/* See ternary_nospec_eq() */
+#define __ternary_nospec_eq __ternary_nospec_eq
+static __always_inline unsigned long __ternary_nospec_eq(unsigned long x,
+		unsigned long y, unsigned long eq, unsigned long ne)
+{
+	unsigned long res;
+
+	asm volatile(
+	"	cmp	%1, %2\n"
+	"	csel	%0, %x3, %x4, eq\n"
+	: "=r" (res)
+	: "r" (x), "Ir" (y), "rZ" (eq), "rZ" (ne)
+	: "cc");
+
+	csdb();
+	return res;
+}
+#endif /* __aarch64__ */
 
 /*
  * Ensure that reads of the counter are treated the same as memory reads
@@ -219,8 +259,31 @@ do {									\
 	(typeof(*ptr))VAL;						\
 })
 
+/* Re-declared here to avoid include dependency. */
+extern bool arch_timer_evtstrm_available(void);
+
+/*
+ * In the common case, cpu_poll_relax() sits waiting in __cmpwait_relaxed()/
+ * __cmpwait_relaxed_timeout() for the ptr value to change.
+ *
+ * State this by defining CPU_POLL_RELAX_WAITS. This enables a time-check
+ * optimization in smp_cond_load_{relaxed,acquire}_timeout(). Note that this
+ * is not ideal for the cpu_relax() fallback but that's not a production
+ * configuration.
+ */
+#define CPU_POLL_RELAX_WAITS
+
+#define cpu_poll_relax(ptr, val, timeout_ns) do {			\
+	if (alternative_has_cap_unlikely(ARM64_HAS_WFXT))		\
+		__cmpwait_relaxed_timeout(ptr, val, timeout_ns);	\
+	else if (arch_timer_evtstrm_available())			\
+		__cmpwait_relaxed(ptr, val);				\
+	else								\
+		cpu_relax();						\
+} while (0)
+
 #include <asm-generic/barrier.h>
 
-#endif	/* __ASSEMBLY__ */
+#endif	/* __ASSEMBLER__ */
 
 #endif	/* __ASM_BARRIER_H */

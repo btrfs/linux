@@ -33,7 +33,7 @@ struct slabinfo {
 	unsigned int hwcache_align, object_size, objs_per_slab;
 	unsigned int sanity_checks, slab_size, store_user, trace;
 	int order, poison, reclaim_account, red_zone;
-	unsigned long partial, objects, slabs, objects_partial, objects_total;
+	unsigned long partial, objects, slabs, objects_partial, total_objects;
 	unsigned long alloc_fastpath, alloc_slowpath;
 	unsigned long free_fastpath, free_slowpath;
 	unsigned long free_frozen, free_add_partial, free_remove_partial;
@@ -193,10 +193,9 @@ static unsigned long get_obj_and_str(const char *name, char **x)
 
 	*x = NULL;
 
-	if (!read_obj(name)) {
-		x = NULL;
+	if (!read_obj(name))
 		return 0;
-	}
+
 	result = strtoul(buffer, &p, 10);
 	while (*p == ' ')
 		p++;
@@ -798,7 +797,7 @@ static void slab_debug(struct slabinfo *s)
 			fprintf(stderr, "%s can only enable trace for one slab at a time\n", s->name);
 	}
 	if (!tracing && s->trace)
-		set_obj(s, "trace", 1);
+		set_obj(s, "trace", 0);
 }
 
 static void totals(void)
@@ -974,7 +973,6 @@ static void totals(void)
 	/* Per object object sizes */
 	avg_objsize = total_used / total_objects;
 	avg_objwaste = total_objwaste / total_objects;
-	avg_partobj = total_partobj * 100 / total_objects;
 	avg_memobj = total_objsize / total_objects;
 
 	printf("Slabcache Totals\n");
@@ -1076,22 +1074,22 @@ static void sort_slabs(void)
 				if (slab_size(s1) == slab_size(s2))
 					result = strcasecmp(s1->name, s2->name);
 				else
-					result = slab_size(s1) < slab_size(s2);
+					result = slab_size(s1) < slab_size(s2) ? 1 : -1;
 			} else if (sort_active) {
 				if (slab_activity(s1) == slab_activity(s2))
 					result = strcasecmp(s1->name, s2->name);
 				else
-					result = slab_activity(s1) < slab_activity(s2);
+					result = slab_activity(s1) < slab_activity(s2) ? 1 : -1;
 			} else if (sort_loss) {
 				if (slab_waste(s1) == slab_waste(s2))
 					result = strcasecmp(s1->name, s2->name);
 				else
-					result = slab_waste(s1) < slab_waste(s2);
+					result = slab_waste(s1) < slab_waste(s2) ? 1 : -1;
 			} else if (sort_partial) {
 				if (s1->partial == s2->partial)
 					result = strcasecmp(s1->name, s2->name);
 				else
-					result = s1->partial < s2->partial;
+					result = s1->partial < s2->partial ? 1 : -1;
 			} else
 				result = strcasecmp(s1->name, s2->name);
 
@@ -1263,10 +1261,9 @@ static void read_slab_dir(void)
 			slab->object_size = get_obj("object_size");
 			slab->objects = get_obj("objects");
 			slab->objects_partial = get_obj("objects_partial");
-			slab->objects_total = get_obj("objects_total");
+			slab->total_objects = get_obj("total_objects");
 			slab->objs_per_slab = get_obj("objs_per_slab");
 			slab->order = get_obj("order");
-			slab->partial = get_obj("partial");
 			slab->partial = get_obj_and_str("partial", &t);
 			decode_numa_list(slab->numa_partial, t);
 			free(t);
@@ -1405,7 +1402,7 @@ struct option opts[] = {
 	{ "numa", no_argument, NULL, 'n' },
 	{ "lines", required_argument, NULL, 'N'},
 	{ "ops", no_argument, NULL, 'o' },
-	{ "partial", no_argument, NULL, 'p'},
+	{ "partial", no_argument, NULL, 'P'},
 	{ "report", no_argument, NULL, 'r' },
 	{ "shrink", no_argument, NULL, 's' },
 	{ "Size", no_argument, NULL, 'S'},

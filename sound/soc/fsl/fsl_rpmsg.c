@@ -15,6 +15,7 @@
 #include <sound/pcm_params.h>
 
 #include "fsl_rpmsg.h"
+#include "fsl_utils.h"
 #include "imx-pcm.h"
 
 #define FSL_RPMSG_RATES        (SNDRV_PCM_RATE_8000 | \
@@ -99,9 +100,11 @@ static int fsl_rpmsg_hw_free(struct snd_pcm_substream *substream,
 static int fsl_rpmsg_startup(struct snd_pcm_substream *substream,
 			     struct snd_soc_dai *cpu_dai)
 {
+	struct fsl_rpmsg *rpmsg = snd_soc_dai_get_drvdata(cpu_dai);
+
 	return snd_pcm_hw_constraint_list(substream->runtime, 0,
 					  SNDRV_PCM_HW_PARAM_RATE,
-					  &fsl_rpmsg_rate_constraints);
+					  &rpmsg->constraint_rates);
 }
 
 static const struct snd_soc_dai_ops fsl_rpmsg_dai_ops = {
@@ -201,12 +204,12 @@ static int fsl_rpmsg_probe(struct platform_device *pdev)
 	struct fsl_rpmsg *rpmsg;
 	int ret;
 
-	dai_drv = devm_kzalloc(&pdev->dev, sizeof(struct snd_soc_dai_driver), GFP_KERNEL);
+	dai_drv = devm_kzalloc_obj(&pdev->dev, struct snd_soc_dai_driver);
 	if (!dai_drv)
 		return -ENOMEM;
 	memcpy(dai_drv, &fsl_rpmsg_dai, sizeof(fsl_rpmsg_dai));
 
-	rpmsg = devm_kzalloc(&pdev->dev, sizeof(struct fsl_rpmsg), GFP_KERNEL);
+	rpmsg = devm_kzalloc_obj(&pdev->dev, struct fsl_rpmsg);
 	if (!rpmsg)
 		return -ENOMEM;
 
@@ -270,6 +273,11 @@ static int fsl_rpmsg_probe(struct platform_device *pdev)
 	rpmsg->pll11k = devm_clk_get_optional(&pdev->dev, "pll11k");
 	if (IS_ERR(rpmsg->pll11k))
 		return PTR_ERR(rpmsg->pll11k);
+
+	fsl_asoc_constrain_rates(&rpmsg->constraint_rates,
+				 &fsl_rpmsg_rate_constraints,
+				 rpmsg->pll8k, rpmsg->pll11k, NULL,
+				 rpmsg->constraint_rates_list);
 
 	platform_set_drvdata(pdev, rpmsg);
 	pm_runtime_enable(&pdev->dev);

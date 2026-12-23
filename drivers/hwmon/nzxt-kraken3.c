@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: GPL-2.0+
 /*
- * hwmon driver for NZXT Kraken X53/X63/X73, Z53/Z63/Z73 and 2023/2023 Elite all in one coolers.
+ * hwmon driver for NZXT Kraken X53/X63/X73, Z53/Z63/Z73, 2023/2023 Elite, and
+ * 2024 Elite all in one coolers.
  * X53 and Z53 in code refer to all models in their respective series (shortened for brevity).
  * 2023 models use the Z53 code paths.
  *
@@ -8,11 +9,13 @@
  * Copyright 2022  Aleksa Savic <savicaleksa83@gmail.com>
  */
 
+#include <linux/cleanup.h>
 #include <linux/debugfs.h>
 #include <linux/hid.h>
 #include <linux/hwmon.h>
 #include <linux/hwmon-sysfs.h>
 #include <linux/jiffies.h>
+#include <linux/ktime.h>
 #include <linux/module.h>
 #include <linux/mutex.h>
 #include <linux/spinlock.h>
@@ -25,6 +28,7 @@
 #define USB_PRODUCT_ID_Z53		0x3008
 #define USB_PRODUCT_ID_KRAKEN2023	0x300E
 #define USB_PRODUCT_ID_KRAKEN2023_ELITE	0x300C
+#define USB_PRODUCT_ID_KRAKEN2024_ELITE	0x3012
 
 enum kinds { X53, Z53, KRAKEN2023 } __packed;
 enum pwm_enable { off, manual, curve } __packed;
@@ -103,7 +107,7 @@ struct kraken3_data {
 	 * was processed after requesting one.
 	 */
 	struct completion status_report_processed;
-	/* For locking the above completion */
+	/* For locking the above completion and updated timestamp */
 	spinlock_t status_completion_lock;
 
 	u8 *buffer;
@@ -117,7 +121,7 @@ struct kraken3_data {
 	enum kinds kind;
 	u8 firmware_version[3];
 
-	unsigned long updated;	/* jiffies */
+	ktime_t updated;
 };
 
 static umode_t kraken3_is_visible(const void *data, enum hwmon_sensor_types type, u32 attr,
@@ -246,6 +250,17 @@ static int kraken3_read_x53(struct kraken3_data *priv)
 	return 0;
 }
 
+static bool kraken3_is_stale(struct kraken3_data *priv)
+{
+	ktime_t updated;
+
+	spin_lock_bh(&priv->status_completion_lock);
+	updated = priv->updated;
+	spin_unlock_bh(&priv->status_completion_lock);
+
+	return ktime_after(ktime_get(), ktime_add_ms(updated, STATUS_VALIDITY));
+}
+
 /* Covers Z53 and KRAKEN2023 device kinds */
 static int kraken3_read_z53(struct kraken3_data *priv)
 {
@@ -254,7 +269,7 @@ static int kraken3_read_z53(struct kraken3_data *priv)
 	if (ret < 0)
 		return ret;
 
-	if (!time_after(jiffies, priv->updated + msecs_to_jiffies(STATUS_VALIDITY))) {
+	if (!kraken3_is_stale(priv)) {
 		/* Data is up to date */
 		goto unlock_and_return;
 	}
@@ -292,7 +307,7 @@ static int kraken3_read(struct device *dev, enum hwmon_sensor_types type, u32 at
 	struct kraken3_data *priv = dev_get_drvdata(dev);
 	int ret;
 
-	if (time_after(jiffies, priv->updated + msecs_to_jiffies(STATUS_VALIDITY))) {
+	if (kraken3_is_stale(priv)) {
 		if (priv->kind == X53)
 			ret = kraken3_read_x53(priv);
 		else
@@ -778,6 +793,7 @@ static int kraken3_raw_event(struct hid_device *hdev, struct hid_report *report,
 	priv->channel_info[0].reported_duty = kraken3_percent_to_pwm(data[PUMP_DUTY_OFFSET]);
 
 	spin_lock(&priv->status_completion_lock);
+	priv->updated = ktime_get();
 	if (priv->kind == X53 && !completion_done(&priv->status_report_processed)) {
 		/* Mark first X-series device report as received */
 		complete_all(&priv->status_report_processed);
@@ -792,14 +808,11 @@ static int kraken3_raw_event(struct hid_device *hdev, struct hid_report *report,
 	}
 	spin_unlock(&priv->status_completion_lock);
 
-	priv->updated = jiffies;
-
 	return 0;
 }
 
-static int kraken3_init_device(struct hid_device *hdev)
+static int kraken3_init_device(struct kraken3_data *priv)
 {
-	struct kraken3_data *priv = hid_get_drvdata(hdev);
 	int ret;
 
 	/* Set the polling interval */
@@ -834,11 +847,25 @@ static int kraken3_get_fw_ver(struct hid_device *hdev)
 	return 0;
 }
 
-static int __maybe_unused kraken3_reset_resume(struct hid_device *hdev)
+/*
+ * Serializes hid_get/set_drvdata() and kraken3_reset_resume() against
+ * kraken3_probe() and kraken3_remove(), since hid_driver_reset_resume()
+ * does not hold hdev's device or input locks.
+ */
+static DEFINE_MUTEX(kraken3_pm_lock);
+
+static int kraken3_reset_resume(struct hid_device *hdev)
 {
+	struct kraken3_data *priv;
 	int ret;
 
-	ret = kraken3_init_device(hdev);
+	guard(mutex)(&kraken3_pm_lock);
+
+	priv = hid_get_drvdata(hdev);
+	if (!priv)
+		return 0;
+
+	ret = kraken3_init_device(priv);
 	if (ret)
 		hid_err(hdev, "req init (reset_resume) failed with %d\n", ret);
 
@@ -876,19 +903,18 @@ static int kraken3_probe(struct hid_device *hdev, const struct hid_device_id *id
 	const char *device_name;
 	int ret;
 
-	priv = devm_kzalloc(&hdev->dev, sizeof(*priv), GFP_KERNEL);
+	priv = devm_kzalloc_obj(&hdev->dev, *priv);
 	if (!priv)
 		return -ENOMEM;
 
 	priv->hdev = hdev;
-	hid_set_drvdata(hdev, priv);
 
 	/*
-	 * Initialize ->updated to STATUS_VALIDITY seconds in the past, making
+	 * Initialize ->updated to STATUS_VALIDITY in the past, making
 	 * the initial empty data invalid for kraken3_read without the need for
 	 * a special case there.
 	 */
-	priv->updated = jiffies - msecs_to_jiffies(STATUS_VALIDITY);
+	priv->updated = ktime_sub_ms(ktime_get(), STATUS_VALIDITY + 1);
 
 	ret = hid_parse(hdev);
 	if (ret) {
@@ -927,6 +953,10 @@ static int kraken3_probe(struct hid_device *hdev, const struct hid_device_id *id
 		priv->kind = KRAKEN2023;
 		device_name = "kraken2023elite";
 		break;
+	case USB_PRODUCT_ID_KRAKEN2024_ELITE:
+		priv->kind = KRAKEN2023;
+		device_name = "kraken2024elite";
+		break;
 	default:
 		ret = -ENODEV;
 		goto fail_and_close;
@@ -944,11 +974,14 @@ static int kraken3_probe(struct hid_device *hdev, const struct hid_device_id *id
 	init_completion(&priv->status_report_processed);
 	spin_lock_init(&priv->status_completion_lock);
 
+	scoped_guard(mutex, &kraken3_pm_lock)
+		hid_set_drvdata(hdev, priv);
+
 	hid_device_io_start(hdev);
-	ret = kraken3_init_device(hdev);
+	ret = kraken3_init_device(priv);
 	if (ret < 0) {
 		hid_err(hdev, "device init failed with %d\n", ret);
-		goto fail_and_close;
+		goto fail_and_stop_io;
 	}
 
 	ret = kraken3_get_fw_ver(hdev);
@@ -960,13 +993,17 @@ static int kraken3_probe(struct hid_device *hdev, const struct hid_device_id *id
 	if (IS_ERR(priv->hwmon_dev)) {
 		ret = PTR_ERR(priv->hwmon_dev);
 		hid_err(hdev, "hwmon registration failed with %d\n", ret);
-		goto fail_and_close;
+		goto fail_and_stop_io;
 	}
 
 	kraken3_debugfs_init(priv, device_name);
 
 	return 0;
 
+fail_and_stop_io:
+	hid_device_io_stop(hdev);
+	scoped_guard(mutex, &kraken3_pm_lock)
+		hid_set_drvdata(hdev, NULL);
 fail_and_close:
 	hid_hw_close(hdev);
 fail_and_stop:
@@ -976,7 +1013,12 @@ fail_and_stop:
 
 static void kraken3_remove(struct hid_device *hdev)
 {
-	struct kraken3_data *priv = hid_get_drvdata(hdev);
+	struct kraken3_data *priv;
+
+	scoped_guard(mutex, &kraken3_pm_lock) {
+		priv = hid_get_drvdata(hdev);
+		hid_set_drvdata(hdev, NULL);
+	}
 
 	debugfs_remove_recursive(priv->debugfs);
 	hwmon_device_unregister(priv->hwmon_dev);
@@ -992,6 +1034,7 @@ static const struct hid_device_id kraken3_table[] = {
 	{ HID_USB_DEVICE(USB_VENDOR_ID_NZXT, USB_PRODUCT_ID_Z53) },
 	{ HID_USB_DEVICE(USB_VENDOR_ID_NZXT, USB_PRODUCT_ID_KRAKEN2023) },
 	{ HID_USB_DEVICE(USB_VENDOR_ID_NZXT, USB_PRODUCT_ID_KRAKEN2023_ELITE) },
+	{ HID_USB_DEVICE(USB_VENDOR_ID_NZXT, USB_PRODUCT_ID_KRAKEN2024_ELITE) },
 	{ }
 };
 
@@ -1003,9 +1046,7 @@ static struct hid_driver kraken3_driver = {
 	.probe = kraken3_probe,
 	.remove = kraken3_remove,
 	.raw_event = kraken3_raw_event,
-#ifdef CONFIG_PM
-	.reset_resume = kraken3_reset_resume,
-#endif
+	.reset_resume = pm_ptr(kraken3_reset_resume),
 };
 
 static int __init kraken3_init(void)

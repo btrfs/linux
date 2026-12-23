@@ -17,8 +17,8 @@ static acpi_status tb_acpi_add_link(acpi_handle handle, u32 level, void *data,
 	struct acpi_device *adev = acpi_fetch_acpi_dev(handle);
 	struct fwnode_handle *fwnode;
 	struct tb_nhi *nhi = data;
+	struct device *dev = NULL;
 	struct pci_dev *pdev;
-	struct device *dev;
 
 	if (!adev)
 		return AE_OK;
@@ -28,7 +28,7 @@ static acpi_status tb_acpi_add_link(acpi_handle handle, u32 level, void *data,
 		return AE_OK;
 
 	/* It needs to reference this NHI */
-	if (dev_fwnode(&nhi->pdev->dev) != fwnode)
+	if (dev_fwnode(nhi->dev) != fwnode)
 		goto out_put;
 
 	/*
@@ -37,7 +37,7 @@ static acpi_status tb_acpi_add_link(acpi_handle handle, u32 level, void *data,
 	 * USB3 ports might not even have a physical device yet if xHCI driver
 	 * isn't bound yet.
 	 */
-	dev = acpi_get_first_physical_node(adev);
+	dev = acpi_bus_get_primary_device(adev);
 	if (!dev || !dev_is_pci(dev))
 		goto out_put;
 
@@ -57,16 +57,16 @@ static acpi_status tb_acpi_add_link(acpi_handle handle, u32 level, void *data,
 		 */
 		pm_runtime_get_sync(&pdev->dev);
 
-		link = device_link_add(&pdev->dev, &nhi->pdev->dev,
+		link = device_link_add(&pdev->dev, nhi->dev,
 				       DL_FLAG_AUTOREMOVE_SUPPLIER |
 				       DL_FLAG_RPM_ACTIVE |
 				       DL_FLAG_PM_RUNTIME);
 		if (link) {
-			dev_dbg(&nhi->pdev->dev, "created link from %s\n",
+			dev_dbg(nhi->dev, "created link from %s\n",
 				dev_name(&pdev->dev));
 			*(bool *)ret = true;
 		} else {
-			dev_warn(&nhi->pdev->dev, "device link creation from %s failed\n",
+			dev_warn(nhi->dev, "device link creation from %s failed\n",
 				 dev_name(&pdev->dev));
 		}
 
@@ -74,6 +74,7 @@ static acpi_status tb_acpi_add_link(acpi_handle handle, u32 level, void *data,
 	}
 
 out_put:
+	put_device(dev);
 	fwnode_handle_put(fwnode);
 	return AE_OK;
 }
@@ -93,7 +94,7 @@ bool tb_acpi_add_links(struct tb_nhi *nhi)
 	acpi_status status;
 	bool ret = false;
 
-	if (!has_acpi_companion(&nhi->pdev->dev))
+	if (!has_acpi_companion(nhi->dev))
 		return false;
 
 	/*
@@ -103,7 +104,7 @@ bool tb_acpi_add_links(struct tb_nhi *nhi)
 	status = acpi_walk_namespace(ACPI_TYPE_DEVICE, ACPI_ROOT_OBJECT, 32,
 				     tb_acpi_add_link, NULL, nhi, (void **)&ret);
 	if (ACPI_FAILURE(status)) {
-		dev_warn(&nhi->pdev->dev, "failed to enumerate tunneled ports\n");
+		dev_warn(nhi->dev, "failed to enumerate tunneled ports\n");
 		return false;
 	}
 
@@ -279,13 +280,9 @@ int tb_acpi_power_off_retimers(struct tb_port *port)
 	return tb_acpi_retimer_set_power(port, false);
 }
 
-static bool tb_acpi_bus_match(struct device *dev)
+static struct acpi_device *tb_acpi_switch_find_companion(struct device *dev)
 {
-	return tb_is_switch(dev) || tb_is_usb4_port_device(dev);
-}
-
-static struct acpi_device *tb_acpi_switch_find_companion(struct tb_switch *sw)
-{
+	struct tb_switch *sw = tb_to_switch(dev);
 	struct tb_switch *parent_sw = tb_switch_parent(sw);
 	struct acpi_device *adev = NULL;
 
@@ -305,7 +302,7 @@ static struct acpi_device *tb_acpi_switch_find_companion(struct tb_switch *sw)
 		struct tb_nhi *nhi = sw->tb->nhi;
 		struct acpi_device *parent_adev;
 
-		parent_adev = ACPI_COMPANION(&nhi->pdev->dev);
+		parent_adev = ACPI_COMPANION(nhi->dev);
 		if (parent_adev)
 			adev = acpi_find_child_device(parent_adev, 0, false);
 	}
@@ -313,36 +310,16 @@ static struct acpi_device *tb_acpi_switch_find_companion(struct tb_switch *sw)
 	return adev;
 }
 
-static struct acpi_device *tb_acpi_find_companion(struct device *dev)
+static struct acpi_device *tb_acpi_usb4_port_find_companion(struct device *dev)
 {
-	/*
-	 * The Thunderbolt/USB4 hierarchy looks like following:
-	 *
-	 * Device (NHI)
-	 *   Device (HR)		// Host router _ADR == 0
-	 *      Device (DFP0)		// Downstream port _ADR == lane 0 adapter
-	 *        Device (DR)		// Device router _ADR == 0
-	 *          Device (UFP)	// Upstream port _ADR == lane 0 adapter
-	 *      Device (DFP1)		// Downstream port _ADR == lane 0 adapter number
-	 *
-	 * At the moment we bind the host router to the corresponding
-	 * Linux device.
-	 */
-	if (tb_is_switch(dev))
-		return tb_acpi_switch_find_companion(tb_to_switch(dev));
-	if (tb_is_usb4_port_device(dev))
-		return acpi_find_child_by_adr(ACPI_COMPANION(dev->parent),
-					      tb_to_usb4_port_device(dev)->port->port);
-	return NULL;
+	return acpi_find_child_by_adr(ACPI_COMPANION(dev->parent),
+				      tb_to_usb4_port_device(dev)->port->port);
 }
 
-static void tb_acpi_setup(struct device *dev)
+static void tb_acpi_usb4_port_setup(struct device *dev)
 {
 	struct acpi_device *adev = ACPI_COMPANION(dev);
 	struct usb4_port *usb4 = tb_to_usb4_port_device(dev);
-
-	if (!adev || !usb4)
-		return;
 
 	if (acpi_check_dsm(adev->handle, &retimer_dsm_guid, 1,
 			   BIT(RETIMER_DSM_QUERY_ONLINE_STATE) |
@@ -350,19 +327,38 @@ static void tb_acpi_setup(struct device *dev)
 		usb4->can_offline = true;
 }
 
-static struct acpi_bus_type tb_acpi_bus = {
-	.name = "thunderbolt",
-	.match = tb_acpi_bus_match,
-	.find_companion = tb_acpi_find_companion,
-	.setup = tb_acpi_setup,
+/*
+ * The Thunderbolt/USB4 hierarchy looks like following:
+ *
+ * Device (NHI)
+ *   Device (HR)		// Host router _ADR == 0
+ *      Device (DFP0)		// Downstream port _ADR == lane 0 adapter
+ *        Device (DR)		// Device router _ADR == 0
+ *          Device (UFP)	// Upstream port _ADR == lane 0 adapter
+ *      Device (DFP1)		// Downstream port _ADR == lane 0 adapter number
+ *
+ * At the moment we bind the host router to the corresponding
+ * Linux device.
+ */
+static struct acpi_dev_type tb_switch_acpi_dev_type = {
+	.dev_type = &tb_switch_type,
+	.find_companion = tb_acpi_switch_find_companion,
 };
 
-int tb_acpi_init(void)
+static struct acpi_dev_type tb_usb4_port_acpi_dev_type = {
+	.dev_type = &usb4_port_device_type,
+	.find_companion = tb_acpi_usb4_port_find_companion,
+	.setup = tb_acpi_usb4_port_setup,
+};
+
+void tb_acpi_init(void)
 {
-	return register_acpi_bus_type(&tb_acpi_bus);
+	register_acpi_dev_type(&tb_switch_acpi_dev_type);
+	register_acpi_dev_type(&tb_usb4_port_acpi_dev_type);
 }
 
 void tb_acpi_exit(void)
 {
-	unregister_acpi_bus_type(&tb_acpi_bus);
+	unregister_acpi_dev_type(&tb_usb4_port_acpi_dev_type);
+	unregister_acpi_dev_type(&tb_switch_acpi_dev_type);
 }

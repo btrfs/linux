@@ -321,8 +321,7 @@ static int rk_cipher_run(struct crypto_engine *engine, void *async_req)
 	algt->stat_req++;
 	rkc->nreq++;
 
-	ivsize = crypto_skcipher_ivsize(tfm);
-	if (areq->iv && crypto_skcipher_ivsize(tfm) > 0) {
+	if (areq->iv && ivsize > 0) {
 		if (rctx->mode & RK_CRYPTO_DEC) {
 			offset = areq->cryptlen - ivsize;
 			scatterwalk_map_and_copy(rctx->backup_iv, areq->src,
@@ -421,13 +420,9 @@ theend:
 	return 0;
 
 theend_sgs:
-	if (sgs == sgd) {
-		dma_unmap_sg(rkc->dev, sgs, 1, DMA_BIDIRECTIONAL);
-	} else {
-		dma_unmap_sg(rkc->dev, sgs, 1, DMA_TO_DEVICE);
-		dma_unmap_sg(rkc->dev, sgd, 1, DMA_FROM_DEVICE);
-	}
+	dma_unmap_sg(rkc->dev, sgs, 1, DMA_TO_DEVICE);
 theend_iv:
+	pm_runtime_put_autosuspend(rkc->dev);
 	return err;
 }
 

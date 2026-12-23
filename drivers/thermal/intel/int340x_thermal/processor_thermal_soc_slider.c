@@ -58,6 +58,16 @@ static DEFINE_MUTEX(slider_param_lock);
 
 static int slider_balanced_param = SOC_SLIDER_VALUE_BALANCE;
 
+/*
+ * The bound device and the profile last set on it, so that a module param
+ * update can be applied at once while the balanced profile is active.
+ * Protected by slider_param_lock.
+ */
+static struct proc_thermal_device *slider_proc_priv;
+static enum platform_profile_option slider_profile = PLATFORM_PROFILE_BALANCED;
+
+static void apply_balanced_params(void);
+
 static int slider_def_balance_set(const char *arg, const struct kernel_param *kp)
 {
 	u8 slider_val;
@@ -66,21 +76,23 @@ static int slider_def_balance_set(const char *arg, const struct kernel_param *kp
 	guard(mutex)(&slider_param_lock);
 
 	ret = kstrtou8(arg, 16, &slider_val);
-	if (!ret) {
-		if (slider_val <= slider_values[SOC_POWER_SLIDER_PERFORMANCE] ||
-		    slider_val >= slider_values[SOC_POWER_SLIDER_POWERSAVE])
-			return -EINVAL;
+	if (ret)
+		return ret;
 
-		slider_balanced_param = slider_val;
-	}
+	if (slider_val <= slider_values[SOC_POWER_SLIDER_PERFORMANCE] ||
+	    slider_val >= slider_values[SOC_POWER_SLIDER_POWERSAVE])
+		return -EINVAL;
 
-	return ret;
+	slider_balanced_param = slider_val;
+	apply_balanced_params();
+
+	return 0;
 }
 
 static int slider_def_balance_get(char *buf, const struct kernel_param *kp)
 {
 	guard(mutex)(&slider_param_lock);
-	return sysfs_emit(buf, "%02x\n", slider_values[SOC_POWER_SLIDER_BALANCE]);
+	return sysfs_emit(buf, "%02x\n", slider_balanced_param);
 }
 
 static const struct kernel_param_ops slider_def_balance_ops = {
@@ -101,14 +113,16 @@ static int slider_def_offset_set(const char *arg, const struct kernel_param *kp)
 	guard(mutex)(&slider_param_lock);
 
 	ret = kstrtou8(arg, 16, &offset);
-	if (!ret) {
-		if (offset > SOC_SLIDER_VALUE_MAXIMUM)
-			return -EINVAL;
+	if (ret)
+		return ret;
 
-		slider_offset = offset;
-	}
+	if (offset > SOC_SLIDER_VALUE_MAXIMUM)
+		return -EINVAL;
 
-	return ret;
+	slider_offset = offset;
+	apply_balanced_params();
+
+	return 0;
 }
 
 static int slider_def_offset_get(char *buf, const struct kernel_param *kp)
@@ -132,11 +146,18 @@ static const struct kernel_param_ops slider_offset_ops = {
 module_param_cb(slider_offset, &slider_offset_ops, NULL, 0644);
 MODULE_PARM_DESC(slider_offset, "Set slider offset");
 
+/*
+ * Last profile requested via platform profile. Used to report back "quiet"
+ * hidden choice, which maps to the same slider value as "low-power".
+ */
+static enum platform_profile_option slider_cur_profile = PLATFORM_PROFILE_BALANCED;
+
 /* Convert from platform power profile option to SoC slider value */
 static int convert_profile_to_power_slider(enum platform_profile_option profile)
 {
 	switch (profile) {
 	case PLATFORM_PROFILE_LOW_POWER:
+	case PLATFORM_PROFILE_QUIET:
 		return slider_values[SOC_POWER_SLIDER_POWERSAVE];
 	case PLATFORM_PROFILE_BALANCED:
 		return slider_values[SOC_POWER_SLIDER_BALANCE];
@@ -176,20 +197,46 @@ static inline void write_soc_slider(struct proc_thermal_device *proc_priv, u64 v
 
 static void set_soc_power_profile(struct proc_thermal_device *proc_priv, int slider)
 {
+	u8 offset;
 	u64 val;
 
 	val = read_soc_slider(proc_priv);
 	val &= ~SLIDER_MASK;
 	val |= FIELD_PREP(SLIDER_MASK, slider) | BIT(SLIDER_ENABLE_BIT);
 
+	if (slider == SOC_SLIDER_VALUE_MINIMUM || slider == SOC_SLIDER_VALUE_MAXIMUM)
+		offset = 0;
+	else
+		offset = slider_offset;
+
 	/* Set the slider offset from module params */
 	val &= ~SLIDER_OFFSET_MASK;
-	val |= FIELD_PREP(SLIDER_OFFSET_MASK, slider_offset);
+	val |= FIELD_PREP(SLIDER_OFFSET_MASK, offset);
 
 	write_soc_slider(proc_priv, val);
 }
 
-/* profile get/set callbacks are called with a profile lock, so no need for local locks */
+/*
+ * The balanced slider value and the offset are used only in the balanced
+ * profile. Apply an update to them at once while it is active, instead of
+ * waiting for the next profile change. The profile itself does not change,
+ * so no platform profile notification is sent. Called with
+ * slider_param_lock held.
+ */
+static void apply_balanced_params(void)
+{
+	if (!slider_proc_priv || slider_profile != PLATFORM_PROFILE_BALANCED)
+		return;
+
+	slider_values[SOC_POWER_SLIDER_BALANCE] = slider_balanced_param;
+	set_soc_power_profile(slider_proc_priv, slider_balanced_param);
+}
+
+/*
+ * The profile get/set callbacks are called with the platform profile lock
+ * held. They also take slider_param_lock, because the module param callbacks
+ * update slider_values and the slider register without the profile lock.
+ */
 
 static int power_slider_platform_profile_set(struct device *dev,
 					     enum platform_profile_option profile)
@@ -210,6 +257,8 @@ static int power_slider_platform_profile_set(struct device *dev,
 		return slider;
 
 	set_soc_power_profile(proc_priv, slider);
+	slider_cur_profile = profile;
+	slider_profile = profile;
 
 	return 0;
 }
@@ -225,12 +274,17 @@ static int power_slider_platform_profile_get(struct device *dev,
 	if (!proc_priv)
 		return -EOPNOTSUPP;
 
+	guard(mutex)(&slider_param_lock);
+
 	val = read_soc_slider(proc_priv);
 	slider = FIELD_GET(SLIDER_MASK, val);
 
 	ret = convert_power_slider_to_profile(slider);
 	if (ret < 0)
 		return ret;
+
+	if (ret == PLATFORM_PROFILE_LOW_POWER && slider_cur_profile == PLATFORM_PROFILE_QUIET)
+		ret = PLATFORM_PROFILE_QUIET;
 
 	*profile = ret;
 
@@ -246,17 +300,42 @@ static int power_slider_platform_profile_probe(void *drvdata, unsigned long *cho
 	return 0;
 }
 
+static int power_slider_platform_profile_hidden_choices(void *drvdata, unsigned long *choices)
+{
+	set_bit(PLATFORM_PROFILE_QUIET, choices);
+
+	return 0;
+}
+
 static const struct platform_profile_ops power_slider_platform_profile_ops = {
 	.probe = power_slider_platform_profile_probe,
+	.hidden_choices = power_slider_platform_profile_hidden_choices,
 	.profile_get = power_slider_platform_profile_get,
 	.profile_set = power_slider_platform_profile_set,
 };
 
+static void power_slider_clear_device(void *data)
+{
+	guard(mutex)(&slider_param_lock);
+	if (slider_proc_priv == data)
+		slider_proc_priv = NULL;
+}
+
 int proc_thermal_soc_power_slider_add(struct pci_dev *pdev, struct proc_thermal_device *proc_priv)
 {
 	struct device *ppdev;
+	int ret;
 
-	set_soc_power_profile(proc_priv, slider_values[SOC_POWER_SLIDER_BALANCE]);
+	scoped_guard(mutex, &slider_param_lock) {
+		slider_values[SOC_POWER_SLIDER_BALANCE] = slider_balanced_param;
+		set_soc_power_profile(proc_priv, slider_values[SOC_POWER_SLIDER_BALANCE]);
+		slider_proc_priv = proc_priv;
+		slider_profile = PLATFORM_PROFILE_BALANCED;
+	}
+
+	ret = devm_add_action_or_reset(&pdev->dev, power_slider_clear_device, proc_priv);
+	if (ret)
+		return ret;
 
 	ppdev = devm_platform_profile_register(&pdev->dev, "SoC Power Slider", proc_priv,
 					       &power_slider_platform_profile_ops);

@@ -7,6 +7,7 @@
 #ifndef _LINUX_BTT_H
 #define _LINUX_BTT_H
 
+#include <linux/cache.h>
 #include <linux/types.h>
 
 #define BTT_SIG_LEN 16
@@ -122,11 +123,8 @@ struct free_entry {
 };
 
 struct aligned_lock {
-	union {
-		spinlock_t lock;
-		u8 cacheline_padding[L1_CACHE_BYTES];
-	};
-};
+	spinlock_t lock;
+} ____cacheline_aligned_in_smp;
 
 /**
  * struct arena_info - handle for an arena
@@ -210,7 +208,7 @@ struct badblocks;
  * @lbasize:		LBA size as requested and presented to upper layers.
  *			This is sector_size + size of any metadata.
  * @sector_size:	The Linux sector size - 512 or 4096
- * @lanes:		Per-lane spinlocks
+ * @nd_region:		&struct nd_region pointer
  * @init_lock:		Mutex used for the BTT initialization
  * @init_state:		Flag describing the initialization state for the BTT
  * @num_arenas:		Number of arenas in the BTT instance

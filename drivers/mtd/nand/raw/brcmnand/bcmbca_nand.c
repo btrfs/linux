@@ -88,7 +88,7 @@ static int bcmbca_nand_probe(struct platform_device *pdev)
 	struct bcmbca_nand_soc *priv;
 	struct brcmnand_soc *soc;
 
-	priv = devm_kzalloc(dev, sizeof(*priv), GFP_KERNEL);
+	priv = devm_kzalloc_obj(dev, *priv);
 	if (!priv)
 		return -ENOMEM;
 	soc = &priv->soc;
@@ -106,7 +106,7 @@ static int bcmbca_nand_probe(struct platform_device *pdev)
 
 static const struct of_device_id bcmbca_nand_of_match[] = {
 	{ .compatible = "brcm,nand-bcm63138" },
-	{},
+	{ }
 };
 MODULE_DEVICE_TABLE(of, bcmbca_nand_of_match);
 

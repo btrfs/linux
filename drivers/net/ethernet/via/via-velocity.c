@@ -1631,8 +1631,8 @@ static int velocity_init_rd_ring(struct velocity_info *vptr)
 {
 	int ret = -ENOMEM;
 
-	vptr->rx.info = kcalloc(vptr->options.numrx,
-				sizeof(struct velocity_rd_info), GFP_KERNEL);
+	vptr->rx.info = kzalloc_objs(struct velocity_rd_info,
+				     vptr->options.numrx);
 	if (!vptr->rx.info)
 		goto out;
 
@@ -1664,9 +1664,8 @@ static int velocity_init_td_ring(struct velocity_info *vptr)
 	/* Init the TD ring entries */
 	for (j = 0; j < vptr->tx.numq; j++) {
 
-		vptr->tx.infos[j] = kcalloc(vptr->options.numtx,
-					    sizeof(struct velocity_td_info),
-					    GFP_KERNEL);
+		vptr->tx.infos[j] = kzalloc_objs(struct velocity_td_info,
+						 vptr->options.numtx);
 		if (!vptr->tx.infos[j])	{
 			while (--j >= 0)
 				kfree(vptr->tx.infos[j]);
@@ -2304,7 +2303,7 @@ static int velocity_change_mtu(struct net_device *dev, int new_mtu)
 		struct rx_info rx;
 		struct tx_info tx;
 
-		tmp_vptr = kzalloc(sizeof(*tmp_vptr), GFP_KERNEL);
+		tmp_vptr = kzalloc_obj(*tmp_vptr);
 		if (!tmp_vptr) {
 			ret = -ENOMEM;
 			goto out_0;
@@ -2943,6 +2942,32 @@ static void velocity_pci_remove(struct pci_dev *pdev)
 	pci_disable_device(pdev);
 }
 
+/**
+ *	velocity_pci_shutdown	-	stop the device on shutdown
+ *	@pdev: PCI device
+ *
+ *	Called on reboot, power off and kexec. Close the interface, which
+ *	stops the chip and masks its interrupts, and disable the PCI device,
+ *	which turns off bus mastering. Otherwise the chip keeps receiving
+ *	packets into its rings by DMA and raising interrupts while the rest
+ *	of the restart runs.
+ */
+static void velocity_pci_shutdown(struct pci_dev *pdev)
+{
+	struct net_device *netdev = pci_get_drvdata(pdev);
+
+	rtnl_lock();
+
+	netif_device_detach(netdev);
+
+	if (netif_running(netdev))
+		dev_close(netdev);
+
+	rtnl_unlock();
+
+	pci_disable_device(pdev);
+}
+
 static int velocity_platform_probe(struct platform_device *pdev)
 {
 	const struct velocity_info_tbl *info;
@@ -3242,6 +3267,7 @@ static struct pci_driver velocity_pci_driver = {
 	.id_table	= velocity_pci_id_table,
 	.probe		= velocity_pci_probe,
 	.remove		= velocity_pci_remove,
+	.shutdown	= velocity_pci_shutdown,
 	.driver = {
 		.pm = &velocity_pm_ops,
 	},

@@ -151,6 +151,24 @@ static bool nfp_flower_check_higher_than_l3(struct flow_rule *rule)
 }
 
 static int
+nfp_flower_check_tun_vni(struct flow_rule *rule,
+			 struct netlink_ext_ack *extack)
+{
+	struct flow_match_enc_keyid enc_keyid;
+
+	if (!flow_rule_match_key(rule, FLOW_DISSECTOR_KEY_ENC_KEYID))
+		return 0;
+
+	flow_rule_match_enc_keyid(rule, &enc_keyid);
+	if (be32_to_cpu(enc_keyid.key->keyid) < VXLAN_N_VID)
+		return 0;
+
+	NL_SET_ERR_MSG_MOD(extack,
+			   "unsupported offload: tunnel key does not fit the 24 bit VNI");
+	return -EOPNOTSUPP;
+}
+
+static int
 nfp_flower_calc_opt_layer(struct flow_dissector_key_enc_opts *enc_opts,
 			  u32 *key_layer_two, int *key_size, bool ipv6,
 			  struct netlink_ext_ack *extack)
@@ -411,6 +429,10 @@ nfp_flower_calculate_key_layers(struct nfp_app *app,
 				NL_SET_ERR_MSG_MOD(extack, "unsupported offload: ingress netdev does not match the expected tunnel type");
 				return -EOPNOTSUPP;
 			}
+
+			err = nfp_flower_check_tun_vni(rule, extack);
+			if (err)
+				return err;
 		}
 	}
 
@@ -549,7 +571,7 @@ nfp_flower_allocate_new(struct nfp_fl_key_ls *key_layer)
 {
 	struct nfp_fl_payload *flow_pay;
 
-	flow_pay = kmalloc(sizeof(*flow_pay), GFP_KERNEL);
+	flow_pay = kmalloc_obj(*flow_pay);
 	if (!flow_pay)
 		return NULL;
 
@@ -979,7 +1001,7 @@ static int nfp_flower_link_flows(struct nfp_fl_payload *merge_flow,
 {
 	struct nfp_fl_payload_link *link;
 
-	link = kmalloc(sizeof(*link), GFP_KERNEL);
+	link = kmalloc_obj(*link);
 	if (!link)
 		return -ENOMEM;
 
@@ -1067,7 +1089,7 @@ int nfp_flower_merge_offloaded_flows(struct nfp_app *app,
 	if (err)
 		goto err_release_metadata;
 
-	merge_info = kmalloc(sizeof(*merge_info), GFP_KERNEL);
+	merge_info = kmalloc_obj(*merge_info);
 	if (!merge_info) {
 		err = -ENOMEM;
 		goto err_remove_rhash;
@@ -1354,7 +1376,7 @@ nfp_flower_add_offload(struct nfp_app *app, struct net_device *netdev,
 	if (!offload_pre_check(flow))
 		return -EOPNOTSUPP;
 
-	key_layer = kmalloc(sizeof(*key_layer), GFP_KERNEL);
+	key_layer = kmalloc_obj(*key_layer);
 	if (!key_layer)
 		return -ENOMEM;
 
@@ -1400,7 +1422,7 @@ nfp_flower_add_offload(struct nfp_app *app, struct net_device *netdev,
 		if (priv->flower_ext_feats & NFP_FL_FEATS_DECAP_V2) {
 			struct nfp_predt_entry *predt;
 
-			predt = kzalloc(sizeof(*predt), GFP_KERNEL);
+			predt = kzalloc_obj(*predt);
 			if (!predt) {
 				err = -ENOMEM;
 				goto err_remove_rhash;
@@ -1901,7 +1923,7 @@ nfp_flower_setup_indr_tc_block(struct net_device *netdev, struct Qdisc *sch, str
 					  &nfp_block_cb_list))
 			return -EBUSY;
 
-		cb_priv = kmalloc(sizeof(*cb_priv), GFP_KERNEL);
+		cb_priv = kmalloc_obj(*cb_priv);
 		if (!cb_priv)
 			return -ENOMEM;
 

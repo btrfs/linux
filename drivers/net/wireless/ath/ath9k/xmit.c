@@ -92,7 +92,8 @@ static void ath_tx_status(struct ieee80211_hw *hw, struct sk_buff *skb)
 	struct ieee80211_sta *sta = info->status.status_driver_data[0];
 
 	if (info->flags & (IEEE80211_TX_CTL_REQ_TX_STATUS |
-			   IEEE80211_TX_STATUS_EOSP)) {
+			   IEEE80211_TX_STATUS_EOSP |
+			   IEEE80211_TX_STAT_TX_FILTERED)) {
 		ieee80211_tx_status_skb(hw, skb);
 		return;
 	}
@@ -168,7 +169,7 @@ static bool ath_merge_ratetbl(struct ieee80211_sta *sta, struct ath_buf *bf,
 	if (!sta)
 		return false;
 
-	ratetbl = rcu_dereference(sta->rates);
+	ratetbl = rcu_dereference_bh(sta->rates);
 	if (!ratetbl)
 		return false;
 
@@ -1993,7 +1994,6 @@ void ath_txq_schedule(struct ath_softc *sc, struct ath_txq *txq)
 
 	ieee80211_txq_schedule_start(hw, txq->mac80211_qnum);
 	spin_lock_bh(&sc->chan_lock);
-	rcu_read_lock();
 
 	if (sc->cur_chan->stopped)
 		goto out;
@@ -2011,7 +2011,6 @@ void ath_txq_schedule(struct ath_softc *sc, struct ath_txq *txq)
 	}
 
 out:
-	rcu_read_unlock();
 	spin_unlock_bh(&sc->chan_lock);
 	ieee80211_txq_schedule_end(hw, txq->mac80211_qnum);
 }
@@ -2476,7 +2475,8 @@ static void ath_tx_complete(struct ath_softc *sc, struct sk_buff *skb,
 			tx_info->flags |= IEEE80211_TX_STAT_ACK;
 	}
 
-	if (tx_info->flags & IEEE80211_TX_CTL_REQ_TX_STATUS) {
+	if (tx_info->flags & (IEEE80211_TX_CTL_REQ_TX_STATUS |
+			      IEEE80211_TX_STAT_TX_FILTERED)) {
 		padpos = ieee80211_hdrlen(hdr->frame_control);
 		padsize = padpos & 3;
 		if (padsize && skb->len>padpos+padsize) {
@@ -2743,6 +2743,11 @@ void ath_tx_edma_tasklet(struct ath_softc *sc)
 			}
 
 			ath9k_csa_update(sc);
+			continue;
+		}
+
+		if (ts.qid >= ATH9K_NUM_TX_QUEUES) {
+			ath_dbg(common, XMIT, "invalid qid %d\n", ts.qid);
 			continue;
 		}
 

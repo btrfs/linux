@@ -981,8 +981,7 @@ static int bcm_enet_open(struct net_device *dev)
 	priv->tx_desc_alloc_size = size;
 	priv->tx_desc_cpu = p;
 
-	priv->tx_skb = kcalloc(priv->tx_ring_size, sizeof(struct sk_buff *),
-			       GFP_KERNEL);
+	priv->tx_skb = kzalloc_objs(struct sk_buff *, priv->tx_ring_size);
 	if (!priv->tx_skb) {
 		ret = -ENOMEM;
 		goto out_free_tx_ring;
@@ -1565,7 +1564,7 @@ static int bcm_enet_set_pauseparam(struct net_device *dev,
 
 	if (priv->has_phy) {
 		if (ecmd->autoneg && (ecmd->rx_pause != ecmd->tx_pause)) {
-			/* asymetric pause mode not supported,
+			/* asymmetric pause mode not supported,
 			 * actually possible but integrated PHY has RO
 			 * asym_pause bit */
 			return -EINVAL;
@@ -1867,14 +1866,14 @@ static int bcm_enet_probe(struct platform_device *pdev)
 	dev->max_mtu = BCMENET_MAX_MTU - VLAN_ETH_HLEN;
 	SET_NETDEV_DEV(dev, &pdev->dev);
 
-	ret = register_netdev(dev);
-	if (ret)
-		goto out_unregister_mdio;
-
 	netif_carrier_off(dev);
 	platform_set_drvdata(pdev, dev);
 	priv->pdev = pdev;
 	priv->net_dev = dev;
+
+	ret = register_netdev(dev);
+	if (ret)
+		goto out_unregister_mdio;
 
 	return 0;
 
@@ -2149,8 +2148,7 @@ static int bcm_enetsw_open(struct net_device *dev)
 	priv->tx_desc_alloc_size = size;
 	priv->tx_desc_cpu = p;
 
-	priv->tx_skb = kcalloc(priv->tx_ring_size, sizeof(struct sk_buff *),
-			       GFP_KERNEL);
+	priv->tx_skb = kzalloc_objs(struct sk_buff *, priv->tx_ring_size);
 	if (!priv->tx_skb) {
 		dev_err(kdev, "cannot allocate tx skb queue\n");
 		ret = -ENOMEM;
@@ -2718,14 +2716,14 @@ static int bcm_enetsw_probe(struct platform_device *pdev)
 
 	spin_lock_init(&priv->enetsw_mdio_lock);
 
-	ret = register_netdev(dev);
-	if (ret)
-		goto out_disable_clk;
-
 	netif_carrier_off(dev);
 	platform_set_drvdata(pdev, dev);
 	priv->pdev = pdev;
 	priv->net_dev = dev;
+
+	ret = register_netdev(dev);
+	if (ret)
+		goto out_disable_clk;
 
 	return 0;
 

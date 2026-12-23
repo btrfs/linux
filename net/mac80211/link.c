@@ -2,7 +2,7 @@
 /*
  * MLO link handling
  *
- * Copyright (C) 2022-2025 Intel Corporation
+ * Copyright (C) 2022-2026 Intel Corporation
  */
 #include <linux/slab.h>
 #include <linux/kernel.h>
@@ -14,29 +14,38 @@
 
 static void ieee80211_update_apvlan_links(struct ieee80211_sub_if_data *sdata)
 {
+	unsigned long rem = ~sdata->vif.valid_links &
+				    GENMASK(IEEE80211_MLD_MAX_NUM_LINKS - 1, 0);
+	struct ieee80211_local *local = sdata->local;
+	unsigned long add = sdata->vif.valid_links;
+	struct wiphy *wiphy = local->hw.wiphy;
 	struct ieee80211_sub_if_data *vlan;
 	struct ieee80211_link_data *link;
-	u16 ap_bss_links = sdata->vif.valid_links;
-	u16 new_links, vlan_links;
-	unsigned long add;
+	struct sta_info *sta;
 
 	list_for_each_entry(vlan, &sdata->u.ap.vlans, u.vlan.list) {
 		int link_id;
 
-		if (!vlan)
+		if (vlan->wdev.use_4addr) {
+			sta = wiphy_dereference(wiphy,
+						vlan->u.vlan.sta);
+			if (sta)
+				add = add & sta->sta.valid_links;
+		}
+
+		if (add == vlan->vif.valid_links)
 			continue;
 
-		/* No support for 4addr with MLO yet */
-		if (vlan->wdev.use_4addr)
-			return;
+		for_each_set_bit(link_id, &add, IEEE80211_MLD_MAX_NUM_LINKS) {
+			vlan->wdev.valid_links |= BIT(link_id);
+			ether_addr_copy(vlan->wdev.links[link_id].addr,
+					sdata->wdev.links[link_id].addr);
+		}
 
-		vlan_links = vlan->vif.valid_links;
-
-		new_links = ap_bss_links;
-
-		add = new_links & ~vlan_links;
-		if (!add)
-			continue;
+		for_each_set_bit(link_id, &rem, IEEE80211_MLD_MAX_NUM_LINKS) {
+			vlan->wdev.valid_links &= ~BIT(link_id);
+			eth_zero_addr(vlan->wdev.links[link_id].addr);
+		}
 
 		ieee80211_vif_set_links(vlan, add, 0);
 
@@ -99,8 +108,13 @@ void ieee80211_link_init(struct ieee80211_sub_if_data *sdata,
 
 		ap_bss = container_of(sdata->bss,
 				      struct ieee80211_sub_if_data, u.ap);
-		ap_bss_conf = sdata_dereference(ap_bss->vif.link_conf[link_id],
-						ap_bss);
+
+		if (deflink)
+			ap_bss_conf = &ap_bss->vif.bss_conf;
+		else
+			ap_bss_conf = sdata_dereference(ap_bss->vif.link_conf[link_id],
+							ap_bss);
+
 		memcpy(link_conf, ap_bss_conf, sizeof(*link_conf));
 	}
 
@@ -112,6 +126,7 @@ void ieee80211_link_init(struct ieee80211_sub_if_data *sdata,
 	link->ap_power_level = IEEE80211_UNSET_POWER_LEVEL;
 	link->user_power_level = sdata->local->user_power_level;
 	link_conf->txpower = INT_MIN;
+	spin_lock_init(&link->ap_tmpl_lock);
 
 	wiphy_work_init(&link->csa.finalize_work,
 			ieee80211_csa_finalize_work);
@@ -119,9 +134,7 @@ void ieee80211_link_init(struct ieee80211_sub_if_data *sdata,
 			ieee80211_color_change_finalize_work);
 	wiphy_delayed_work_init(&link->color_collision_detect_work,
 				ieee80211_color_collision_detection_work);
-	INIT_LIST_HEAD(&link->assigned_chanctx_list);
-	INIT_LIST_HEAD(&link->reserved_chanctx_list);
-	wiphy_delayed_work_init(&link->dfs_cac_timer_work,
+	wiphy_hrtimer_work_init(&link->dfs_cac_timer_work,
 				ieee80211_dfs_cac_timer_work);
 
 	if (!deflink) {
@@ -139,12 +152,7 @@ void ieee80211_link_init(struct ieee80211_sub_if_data *sdata,
 		default:
 			WARN_ON(1);
 		}
-
-		ieee80211_link_debugfs_add(link);
 	}
-
-	rcu_assign_pointer(sdata->vif.link_conf[link_id], link_conf);
-	rcu_assign_pointer(sdata->link[link_id], link);
 }
 
 void ieee80211_link_stop(struct ieee80211_link_data *link)
@@ -160,7 +168,7 @@ void ieee80211_link_stop(struct ieee80211_link_data *link)
 			  &link->csa.finalize_work);
 
 	if (link->sdata->wdev.links[link->link_id].cac_started) {
-		wiphy_delayed_work_cancel(link->sdata->local->hw.wiphy,
+		wiphy_hrtimer_work_cancel(link->sdata->local->hw.wiphy,
 					  &link->dfs_cac_timer_work);
 		cfg80211_cac_event(link->sdata->dev,
 				   &link->conf->chanreq.oper,
@@ -176,9 +184,65 @@ struct link_container {
 	struct ieee80211_bss_conf conf;
 };
 
+struct ieee80211_link_data *
+ieee80211_alloc_link(struct ieee80211_sub_if_data *sdata, int link_id)
+{
+	bool non_sta = sdata->vif.type != NL80211_IFTYPE_STATION;
+	struct link_container *link;
+
+	link = kzalloc_obj(*link);
+	if (!link)
+		return NULL;
+
+	ieee80211_link_init(sdata, link_id, &link->data, &link->conf);
+	ieee80211_link_setup(&link->data);
+	if (sdata->vif.type != NL80211_IFTYPE_AP_VLAN)
+		ieee80211_set_wmm_default(&link->data, true, non_sta);
+
+	return &link->data;
+}
+
+void ieee80211_free_link(struct ieee80211_link_data *link)
+{
+	struct link_container *container =
+		container_of(link, struct link_container, data);
+
+	ieee80211_link_stop(link);
+	kfree(container);
+}
+
+void ieee80211_link_attach(struct ieee80211_link_data *link)
+{
+	struct ieee80211_sub_if_data *sdata = link->sdata;
+
+	if (link != &sdata->deflink)
+		ieee80211_link_debugfs_add(link);
+
+	rcu_assign_pointer(sdata->vif.link_conf[link->link_id], link->conf);
+	rcu_assign_pointer(sdata->link[link->link_id], link);
+}
+
+void ieee80211_link_detach(struct ieee80211_link_data *link)
+{
+	struct ieee80211_sub_if_data *sdata = link->sdata;
+
+	/*
+	 * The deflink's debugfs lives directly in the vif directory and is
+	 * (re)created together with it in ieee80211_debugfs_recreate_netdev();
+	 * it is torn down explicitly in ieee80211_tear_down_links() after that
+	 * recreation, so skip it here.
+	 */
+	if (link != &sdata->deflink)
+		ieee80211_link_debugfs_remove(link);
+
+	rcu_assign_pointer(sdata->vif.link_conf[link->link_id], NULL);
+	rcu_assign_pointer(sdata->link[link->link_id], NULL);
+}
+
 static void ieee80211_tear_down_links(struct ieee80211_sub_if_data *sdata,
 				      struct link_container **links, u16 mask)
 {
+	struct ieee80211_link_data *stop[IEEE80211_MLD_MAX_NUM_LINKS] = {};
 	struct ieee80211_link_data *link;
 	LIST_HEAD(keys);
 	unsigned int link_id;
@@ -192,22 +256,19 @@ static void ieee80211_tear_down_links(struct ieee80211_sub_if_data *sdata,
 		if (WARN_ON(!link))
 			continue;
 		ieee80211_remove_link_keys(link, &keys);
-		ieee80211_link_debugfs_remove(link);
-		ieee80211_link_stop(link);
+		if (link == &sdata->deflink)
+			ieee80211_link_debugfs_remove(link);
+		stop[link_id] = link;
 	}
 
+	/* drain RCU readers before cancelling work they may queue */
 	synchronize_rcu();
 
-	ieee80211_free_key_list(sdata->local, &keys);
-}
-
-static void ieee80211_free_links(struct ieee80211_sub_if_data *sdata,
-				 struct link_container **links)
-{
-	unsigned int link_id;
-
 	for (link_id = 0; link_id < IEEE80211_MLD_MAX_NUM_LINKS; link_id++)
-		kfree(links[link_id]);
+		if (stop[link_id])
+			ieee80211_link_stop(stop[link_id]);
+
+	ieee80211_free_key_list(sdata->local, &keys);
 }
 
 static int ieee80211_check_dup_link_addrs(struct ieee80211_sub_if_data *sdata)
@@ -278,14 +339,17 @@ static int ieee80211_vif_update_links(struct ieee80211_sub_if_data *sdata,
 {
 	u16 old_links = sdata->vif.valid_links;
 	u16 old_active = sdata->vif.active_links;
+	u16 old_dormant = sdata->vif.dormant_links;
 	unsigned long add = new_links & ~old_links;
 	unsigned long rem = old_links & ~new_links;
+	unsigned long sta_rem = rem;
 	unsigned int link_id;
 	int ret;
-	struct link_container *links[IEEE80211_MLD_MAX_NUM_LINKS] = {}, *link;
+	struct link_container *links[IEEE80211_MLD_MAX_NUM_LINKS] = {};
 	struct ieee80211_bss_conf *old[IEEE80211_MLD_MAX_NUM_LINKS];
 	struct ieee80211_link_data *old_data[IEEE80211_MLD_MAX_NUM_LINKS];
 	bool use_deflink = old_links == 0; /* set for error case */
+	struct sta_info *sta;
 
 	lockdep_assert_wiphy(sdata->local->hw.wiphy);
 
@@ -294,18 +358,23 @@ static int ieee80211_vif_update_links(struct ieee80211_sub_if_data *sdata,
 	if (old_links == new_links && dormant_links == sdata->vif.dormant_links)
 		return 0;
 
+	if (!old_links || !new_links)
+		WARN_ON(sta_info_flush(sdata, -1) > 0);
+
 	/* if there were no old links, need to clear the pointers to deflink */
 	if (!old_links)
 		rem |= BIT(0);
 
 	/* allocate new link structures first */
 	for_each_set_bit(link_id, &add, IEEE80211_MLD_MAX_NUM_LINKS) {
-		link = kzalloc(sizeof(*link), GFP_KERNEL);
-		if (!link) {
+		struct ieee80211_link_data *data;
+
+		data = ieee80211_alloc_link(sdata, link_id);
+		if (!data) {
 			ret = -ENOMEM;
 			goto free;
 		}
-		links[link_id] = link;
+		links[link_id] = container_of(data, struct link_container, data);
 	}
 
 	/* keep track of the old pointers for the driver */
@@ -317,18 +386,20 @@ static int ieee80211_vif_update_links(struct ieee80211_sub_if_data *sdata,
 
 	/* grab old links to free later */
 	for_each_set_bit(link_id, &rem, IEEE80211_MLD_MAX_NUM_LINKS) {
-		if (rcu_access_pointer(sdata->link[link_id]) != &sdata->deflink) {
+		struct ieee80211_link_data *old_link =
+			rcu_access_pointer(sdata->link[link_id]);
+
+		if (old_link != &sdata->deflink) {
 			/*
 			 * we must have allocated the data through this path so
 			 * we know we can free both at the same time
 			 */
-			to_free[link_id] = container_of(rcu_access_pointer(sdata->link[link_id]),
+			to_free[link_id] = container_of(old_link,
 							typeof(*links[link_id]),
 							data);
 		}
 
-		RCU_INIT_POINTER(sdata->link[link_id], NULL);
-		RCU_INIT_POINTER(sdata->vif.link_conf[link_id], NULL);
+		ieee80211_link_detach(old_link);
 	}
 
 	if (!old_links)
@@ -339,14 +410,14 @@ static int ieee80211_vif_update_links(struct ieee80211_sub_if_data *sdata,
 		WARN_ON(!use_deflink &&
 			rcu_access_pointer(sdata->link[link_id]) == &sdata->deflink);
 
-		link = links[link_id];
-		ieee80211_link_init(sdata, link_id, &link->data, &link->conf);
-		ieee80211_link_setup(&link->data);
+		ieee80211_link_attach(&links[link_id]->data);
 	}
 
-	if (new_links == 0)
+	if (new_links == 0) {
 		ieee80211_link_init(sdata, -1, &sdata->deflink,
 				    &sdata->vif.bss_conf);
+		ieee80211_link_attach(&sdata->deflink);
+	}
 
 	ret = ieee80211_check_dup_link_addrs(sdata);
 	if (!ret) {
@@ -376,14 +447,46 @@ static int ieee80211_vif_update_links(struct ieee80211_sub_if_data *sdata,
 		ret = 0;
 
 	if (ret) {
-		/* restore config */
-		memcpy(sdata->link, old_data, sizeof(old_data));
-		memcpy(sdata->vif.link_conf, old, sizeof(old));
-		ieee80211_set_vif_links_bitmaps(sdata, old_links, dormant_links);
+		/* restore config; add/rem can overlap on link 0, so detach first */
+		for_each_set_bit(link_id, &add, IEEE80211_MLD_MAX_NUM_LINKS)
+			ieee80211_link_detach(&links[link_id]->data);
+		for_each_set_bit(link_id, &rem, IEEE80211_MLD_MAX_NUM_LINKS)
+			ieee80211_link_attach(old_data[link_id]);
+		ieee80211_set_vif_links_bitmaps(sdata, old_links, old_dormant);
+		/* the new links were published, wait before freeing them */
+		synchronize_rcu();
 		/* and free (only) the newly allocated links */
 		memset(to_free, 0, sizeof(links));
 		goto free;
 	}
+
+	/* try to remove links that are now invalid from (MLO) stations */
+	list_for_each_entry(sta, &sdata->local->sta_list, list) {
+		unsigned long rem_links = sta->sta.valid_links & sta_rem;
+
+		if (sta->sdata != sdata)
+			continue;
+
+		/*
+		 * skip stations that would have no links left,
+		 * those will be removed completely later
+		 */
+		if (sta->sta.valid_links == rem_links)
+			continue;
+
+		for_each_set_bit(link_id, &rem_links,
+				 IEEE80211_MLD_MAX_NUM_LINKS)
+			ieee80211_sta_remove_link(sta, link_id);
+	}
+
+	/*
+	 * Remove stations using any removed links. Note that due
+	 * to the above station link removal, this only removes
+	 * stations that were skipped above because they'd have no
+	 * links left after link removal.
+	 */
+	for_each_set_bit(link_id, &sta_rem, IEEE80211_MLD_MAX_NUM_LINKS)
+		sta_info_flush(sdata, link_id);
 
 	/* use deflink/bss_conf again if and only if there are no more links */
 	use_deflink = new_links == 0;
@@ -392,13 +495,16 @@ static int ieee80211_vif_update_links(struct ieee80211_sub_if_data *sdata,
 free:
 	/* if we failed during allocation, only free all */
 	for (link_id = 0; link_id < IEEE80211_MLD_MAX_NUM_LINKS; link_id++) {
-		kfree(links[link_id]);
+		if (links[link_id])
+			ieee80211_free_link(&links[link_id]->data);
 		links[link_id] = NULL;
 	}
 deinit:
-	if (use_deflink)
+	if (use_deflink) {
 		ieee80211_link_init(sdata, -1, &sdata->deflink,
 				    &sdata->vif.bss_conf);
+		ieee80211_link_attach(&sdata->deflink);
+	}
 	return ret;
 }
 
@@ -410,7 +516,13 @@ int ieee80211_vif_set_links(struct ieee80211_sub_if_data *sdata,
 
 	ret = ieee80211_vif_update_links(sdata, links, new_links,
 					 dormant_links);
-	ieee80211_free_links(sdata, links);
+
+	/*
+	 * Removed links were already stopped and RCU-synchronized in
+	 * ieee80211_tear_down_links(), so only the memory is left to free.
+	 */
+	for (int i = 0; i < IEEE80211_MLD_MAX_NUM_LINKS; i++)
+		kfree(links[i]);
 
 	return ret;
 }

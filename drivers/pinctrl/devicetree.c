@@ -6,6 +6,7 @@
  */
 
 #include <linux/device.h>
+#include <linux/err.h>
 #include <linux/of.h>
 #include <linux/pinctrl/pinctrl.h>
 #include <linux/slab.h>
@@ -58,8 +59,6 @@ void pinctrl_dt_free_maps(struct pinctrl *p)
 			    dt_map->num_maps);
 		kfree(dt_map);
 	}
-
-	of_node_put(p->dev->of_node);
 }
 
 static int dt_remember_or_free_map(struct pinctrl *p, const char *statename,
@@ -68,6 +67,10 @@ static int dt_remember_or_free_map(struct pinctrl *p, const char *statename,
 {
 	int i;
 	struct pinctrl_dt_map *dt_map;
+
+	/* Initialize dev_name before any allocation can fail */
+	for (i = 0; i < num_maps; i++)
+		map[i].dev_name = NULL;
 
 	/* Initialize common mapping table entry fields */
 	for (i = 0; i < num_maps; i++) {
@@ -84,7 +87,7 @@ static int dt_remember_or_free_map(struct pinctrl *p, const char *statename,
 	}
 
 	/* Remember the converted mapping table entries */
-	dt_map = kzalloc(sizeof(*dt_map), GFP_KERNEL);
+	dt_map = kzalloc_obj(*dt_map);
 	if (!dt_map)
 		goto err_free_map;
 
@@ -102,58 +105,64 @@ err_free_map:
 
 struct pinctrl_dev *of_pinctrl_get(struct device_node *np)
 {
-	return get_pinctrl_dev_from_of_node(np);
+	return get_pinctrl_dev_from_fwnode(of_fwnode_handle(np));
 }
 EXPORT_SYMBOL_GPL(of_pinctrl_get);
+
+static struct pinctrl_dev *dt_find_controller(struct device_node *np_config,
+					      const struct fwnode_handle *stop_fwnode)
+{
+	struct device_node *np_pctldev __free(device_node) = of_node_get(np_config);
+	struct pinctrl_dev *pctldev;
+	bool allow_default = false;
+
+	for (;;) {
+		if (!allow_default)
+			allow_default = of_property_read_bool(np_pctldev, "pinctrl-use-default");
+
+		np_pctldev = of_get_next_parent(np_pctldev);
+		if (!np_pctldev || of_node_is_root(np_pctldev)) {
+			/* keep deferring if modules are enabled */
+			if (IS_ENABLED(CONFIG_MODULES) && !allow_default)
+				return ERR_PTR(-EPROBE_DEFER);
+			return ERR_PTR(-ENODEV);
+		}
+		if (of_fwnode_handle(np_pctldev) == stop_fwnode)
+			return NULL;
+		pctldev = get_pinctrl_dev_from_fwnode(of_fwnode_handle(np_pctldev));
+		if (pctldev)
+			return pctldev;
+	}
+}
 
 static int dt_to_map_one_config(struct pinctrl *p,
 				struct pinctrl_dev *hog_pctldev,
 				const char *statename,
 				struct device_node *np_config)
 {
-	struct pinctrl_dev *pctldev = NULL;
-	struct device_node *np_pctldev;
+	struct pinctrl_dev *pctldev;
 	const struct pinctrl_ops *ops;
 	int ret;
 	struct pinctrl_map *map;
 	unsigned int num_maps;
-	bool allow_default = false;
 
-	/* Find the pin controller containing np_config */
-	np_pctldev = of_node_get(np_config);
-	for (;;) {
-		if (!allow_default)
-			allow_default = of_property_read_bool(np_pctldev,
-							      "pinctrl-use-default");
-
-		np_pctldev = of_get_next_parent(np_pctldev);
-		if (!np_pctldev || of_node_is_root(np_pctldev)) {
-			of_node_put(np_pctldev);
-			ret = -ENODEV;
-			/* keep deferring if modules are enabled */
-			if (IS_ENABLED(CONFIG_MODULES) && !allow_default && ret < 0)
-				ret = -EPROBE_DEFER;
-			return ret;
-		}
-		/* If we're creating a hog we can use the passed pctldev */
-		if (hog_pctldev && (np_pctldev == p->dev->of_node)) {
-			pctldev = hog_pctldev;
-			break;
-		}
-		pctldev = get_pinctrl_dev_from_of_node(np_pctldev);
-		if (pctldev)
-			break;
+	pctldev = dt_find_controller(np_config, p->fwnode);
+	if (IS_ERR(pctldev))
+		return PTR_ERR(pctldev);
+	if (!pctldev) {
 		/*
-		 * Do not defer probing of hogs (circular loop)
-		 *
-		 * Return 1 to let the caller catch the case.
+		 * Self-referenced configs are hogs (or belong to an unregistered
+		 * child controller). Use hog_pctldev during hog claiming
+		 * (not on pinctrldev_list yet), or skip on normal lookups to
+		 * avoid circular deferral and sibling re-claiming of hogs.
 		 */
-		if (np_pctldev == p->dev->of_node) {
-			of_node_put(np_pctldev);
-			return 1;
-		}
+		if (!hog_pctldev)
+			return 0;
+		pctldev = hog_pctldev;
+	} else if (hog_pctldev) {
+		/* Skip external controller configs while claiming hogs */
+		return 0;
 	}
-	of_node_put(np_pctldev);
 
 	/*
 	 * Call pinctrl driver to parse device tree node, and
@@ -175,7 +184,7 @@ static int dt_to_map_one_config(struct pinctrl *p,
 		 * return.
 		 */
 		dev_info(p->dev,
-			 "there is not valid maps for state %s\n", statename);
+			 "there are no valid maps for state %s\n", statename);
 		return 0;
 	}
 
@@ -187,7 +196,7 @@ static int dt_remember_dummy_state(struct pinctrl *p, const char *statename)
 {
 	struct pinctrl_map *map;
 
-	map = kzalloc(sizeof(*map), GFP_KERNEL);
+	map = kzalloc_obj(*map);
 	if (!map)
 		return -ENOMEM;
 
@@ -199,7 +208,7 @@ static int dt_remember_dummy_state(struct pinctrl *p, const char *statename)
 
 int pinctrl_dt_to_map(struct pinctrl *p, struct pinctrl_dev *pctldev)
 {
-	struct device_node *np = p->dev->of_node;
+	struct device_node *np = to_of_node(p->fwnode);
 	int state, ret;
 	char *propname;
 	struct property *prop;
@@ -209,16 +218,13 @@ int pinctrl_dt_to_map(struct pinctrl *p, struct pinctrl_dev *pctldev)
 	phandle phandle;
 	struct device_node *np_config;
 
-	/* CONFIG_OF enabled, p->dev not instantiated from DT */
+	/* CONFIG_OF enabled, no DT node on device or pctldev->fwnode */
 	if (!np) {
 		if (of_have_populated_dt())
 			dev_dbg(p->dev,
 				"no of_node; not parsing pinctrl DT\n");
 		return 0;
 	}
-
-	/* We may store pointers to property names within the node */
-	of_node_get(np);
 
 	/* For each defined state ID */
 	for (state = 0; ; state++) {
@@ -266,11 +272,8 @@ int pinctrl_dt_to_map(struct pinctrl *p, struct pinctrl_dev *pctldev)
 			}
 
 			/* Parse the node */
-			ret = dt_to_map_one_config(p, pctldev, statename,
-						   np_config);
+			ret = dt_to_map_one_config(p, pctldev, statename, np_config);
 			of_node_put(np_config);
-			if (ret == 1)
-				continue;
 			if (ret < 0)
 				goto err;
 		}

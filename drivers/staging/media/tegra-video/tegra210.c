@@ -346,7 +346,8 @@ static void tegra_channel_capture_error_recover(struct tegra_vi_channel *chan,
 
 	/* recover CSI block */
 	subdev = tegra_channel_get_remote_csi_subdev(chan);
-	tegra_csi_error_recover(subdev);
+	if (subdev)
+		tegra_csi_error_recover(subdev);
 }
 
 static struct tegra_channel_buffer *
@@ -362,8 +363,7 @@ dequeue_buf_done(struct tegra_vi_channel *chan)
 
 	buf = list_first_entry(&chan->done,
 			       struct tegra_channel_buffer, queue);
-	if (buf)
-		list_del_init(&buf->queue);
+	list_del_init(&buf->queue);
 	spin_unlock(&chan->done_lock);
 
 	return buf;

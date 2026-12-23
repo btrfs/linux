@@ -22,6 +22,7 @@ Hardware Monitoring Kernel Drivers
    abituguru
    abituguru3
    acbel-fsg032
+   acer-aspire14-ec
    acpi_power_meter
    ad7314
    adc128d818
@@ -41,7 +42,9 @@ Hardware Monitoring Kernel Drivers
    adt7475
    aht10
    amc6821
+   aps-379
    aquacomputer_d5next
+   arctic_fan_controller
    asb100
    asc7621
    aspeed-g6-pwm-tach
@@ -49,10 +52,11 @@ Hardware Monitoring Kernel Drivers
    asus_ec_sensors
    asus_rog_ryujin
    asus_wmi_sensors
+   axiado-pwm-fan
+   axiado-tsadc
    bcm54140
    bel-pfe
    bpa-rs600
-   bt1-pvt
    cgbc-hwmon
    chipcap2
    coretemp
@@ -60,6 +64,7 @@ Hardware Monitoring Kernel Drivers
    corsair-psu
    cros_ec_hwmon
    crps
+   d1u74t
    da9052
    da9055
    dell-smm-hwmon
@@ -67,14 +72,17 @@ Hardware Monitoring Kernel Drivers
    dps920ab
    drivetemp
    ds1621
-   ds620
+   e50sn12051
    emc1403
+   emc1812
    emc2103
    emc2305
    emc6w201
    f71805f
    f71882fg
    fam15h_power
+   fs1412
+   fs1603
    fsp-3y
    ftsteutates
    g760a
@@ -84,7 +92,9 @@ Hardware Monitoring Kernel Drivers
    gl518sm
    gpd-fan
    gxp-fan-ctrl
+   hac300s
    hih6130
+   honor-fmi
    hp-wmi-sensors
    hs3001
    htu31
@@ -98,6 +108,7 @@ Hardware Monitoring Kernel Drivers
    ina3221
    inspur-ipsps1
    intel-m10-bmc-hwmon
+   ionic-hwmon
    ir35221
    ir38064
    ir36021
@@ -107,9 +118,13 @@ Hardware Monitoring Kernel Drivers
    jc42
    k10temp
    k8temp
+   kb9002
    kbatt
    kfan
    lan966x
+   lan969x-fan
+   lattepanda-sigma-ec
+   lenovo-shm-sensors
    lineage-pem
    lm25066
    lm63
@@ -143,7 +158,11 @@ Hardware Monitoring Kernel Drivers
    ltc4260
    ltc4261
    ltc4282
+   ltc4283
    ltc4286
+   lx1308
+   macsmc-hwmon
+   marvel-env
    max127
    max15301
    max16064
@@ -151,9 +170,12 @@ Hardware Monitoring Kernel Drivers
    max1619
    max16601
    max1668
-   max197
+   max17616
    max20730
    max20751
+   max20826
+   max20830
+   max20860a
    max31722
    max31730
    max31760
@@ -171,20 +193,29 @@ Hardware Monitoring Kernel Drivers
    mc33xs2410_hwmon
    mc34vr500
    mcp3021
+   mcp9982
    menf21bmc
+   minisforum-um780xtx
    mlxreg-fan
    mp2856
    mp2869
    mp2888
    mp2891
+   mp2925
    mp29502
    mp2975
+   mp2985
    mp2993
    mp5023
    mp5920
+   mp5926
    mp5990
    mp9941
+   mp9945
+   mpq82d00
+   mpq8646
    mpq8785
+   msi_mystic_light
    nct6683
    nct6775
    nct7363
@@ -208,13 +239,16 @@ Hardware Monitoring Kernel Drivers
    pmbus
    powerz
    powr1220
+   prom21-xhci
    pt5161l
    pxe1610
    pwm-fan
    q54sj108a2
    qnap-mcu-hwmon
    raspberrypi-hwmon
-   sa67
+   raspberrypi-pmic-hwmon
+   razer_pwm_pc_fan_controller
+   rtq2886b
    sbrmi
    sbtsi_temp
    sch5627
@@ -227,19 +261,25 @@ Hardware Monitoring Kernel Drivers
    sht3x
    sht4x
    shtc1
+   simatic-ipc-ec-sensors
    sis5595
    sl28cpld
+   stef48h28
    smpro-hwmon
    smsc47b397
    smsc47m192
    smsc47m1
+   socfpga-hwmon
    sparx5-temp
    spd5118
+   sq24860
+   starfive-pwm-fan
    stpddc60
    surface_fan
    sy7636a-hwmon
    tc654
    tc74
+   tda38740
    thmc50
    tmp102
    tmp103
@@ -253,12 +293,15 @@ Hardware Monitoring Kernel Drivers
    tps40422
    tps53679
    tps546d24
+   tsc1641
+   tvs-mpfs
    twl4030-madc-hwmon
    ucd9000
    ucd9200
    vexpress
    via686a
    vt1211
+   vt7505
    w83627ehf
    w83627hf
    w83773g
@@ -275,11 +318,5 @@ Hardware Monitoring Kernel Drivers
    xdp710
    xdpe12284
    xdpe152c4
+   yogafan
    zl6100
-
-.. only::  subproject and html
-
-   Indices
-   =======
-
-   * :ref:`genindex`

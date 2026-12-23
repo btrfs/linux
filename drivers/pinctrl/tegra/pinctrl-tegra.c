@@ -13,6 +13,7 @@
 #include <linux/err.h>
 #include <linux/init.h>
 #include <linux/io.h>
+#include <linux/module.h>
 #include <linux/of.h>
 #include <linux/platform_device.h>
 #include <linux/seq_file.h>
@@ -29,11 +30,17 @@
 
 static inline u32 pmx_readl(struct tegra_pmx *pmx, u32 bank, u32 reg)
 {
+	if (WARN_ON_ONCE(bank >= pmx->nbanks))
+		return 0;
+
 	return readl(pmx->regs[bank] + reg);
 }
 
 static inline void pmx_writel(struct tegra_pmx *pmx, u32 val, u32 bank, u32 reg)
 {
+	if (WARN_ON_ONCE(bank >= pmx->nbanks))
+		return;
+
 	writel_relaxed(val, pmx->regs[bank] + reg);
 	/* make sure pinmux register write completed */
 	pmx_readl(pmx, bank, reg);
@@ -524,7 +531,7 @@ static int tegra_pinconf_reg(struct tegra_pmx *pmx,
 		return -ENOTSUPP;
 	}
 
-	if (*reg < 0 || *bit < 0)  {
+	if (*reg < 0 || *bit < 0 || *bank < 0 || *bank >= pmx->nbanks)  {
 		if (report_err) {
 			const char *prop = "unknown";
 			int i;
@@ -832,30 +839,26 @@ int tegra_pinctrl_probe(struct platform_device *pdev,
 	int fn, gn, gfn;
 	unsigned long backup_regs_size = 0;
 
-	pmx = devm_kzalloc(&pdev->dev, sizeof(*pmx), GFP_KERNEL);
+	pmx = devm_kzalloc_flex(&pdev->dev, *pmx, pingroup_configs,
+				soc_data->ngroups);
 	if (!pmx)
 		return -ENOMEM;
 
 	pmx->dev = &pdev->dev;
 	pmx->soc = soc_data;
-
-	pmx->pingroup_configs = devm_kcalloc(&pdev->dev,
-					     pmx->soc->ngroups, sizeof(*pmx->pingroup_configs),
-					     GFP_KERNEL);
-	if (!pmx->pingroup_configs)
-		return -ENOMEM;
+	pmx->num_pingroup_configs = soc_data->ngroups;
 
 	/*
 	 * Each mux group will appear in 4 functions' list of groups.
 	 * This over-allocates slightly, since not all groups are mux groups.
 	 */
-	pmx->group_pins = devm_kcalloc(&pdev->dev, pmx->soc->ngroups * 4,
-				       sizeof(*pmx->group_pins), GFP_KERNEL);
+	pmx->group_pins = devm_kzalloc_objs(&pdev->dev, *pmx->group_pins,
+					    pmx->soc->ngroups * 4);
 	if (!pmx->group_pins)
 		return -ENOMEM;
 
-	pmx->functions = devm_kcalloc(&pdev->dev, pmx->soc->nfunctions,
-				      sizeof(*pmx->functions), GFP_KERNEL);
+	pmx->functions = devm_kzalloc_objs(&pdev->dev, *pmx->functions,
+					   pmx->soc->nfunctions);
 	if (!pmx->functions)
 		return -ENOMEM;
 
@@ -906,9 +909,10 @@ int tegra_pinctrl_probe(struct platform_device *pdev,
 		backup_regs_size += resource_size(res);
 	}
 	pmx->nbanks = i;
+	if (!pmx->nbanks)
+		return -ENODEV;
 
-	pmx->regs = devm_kcalloc(&pdev->dev, pmx->nbanks, sizeof(*pmx->regs),
-				 GFP_KERNEL);
+	pmx->regs = devm_kzalloc_objs(&pdev->dev, *pmx->regs, pmx->nbanks);
 	if (!pmx->regs)
 		return -ENOMEM;
 
@@ -940,3 +944,4 @@ int tegra_pinctrl_probe(struct platform_device *pdev,
 
 	return 0;
 }
+EXPORT_SYMBOL_GPL(tegra_pinctrl_probe);

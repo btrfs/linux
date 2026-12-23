@@ -46,6 +46,13 @@ int snd_seq_queue_get_cur_queues(void)
 
 /*----------------------------------------------------------------*/
 
+#define QPTR_DELETING	((void *)-1)
+
+static inline bool is_valid_queue(const struct snd_seq_queue *q)
+{
+	return q && q != QPTR_DELETING;
+}
+
 /* assign queue id and insert to list */
 static int queue_list_add(struct snd_seq_queue *q)
 {
@@ -69,17 +76,29 @@ static struct snd_seq_queue *queue_list_remove(int id, int client)
 
 	guard(spinlock_irqsave)(&queue_list_lock);
 	q = queue_list[id];
-	if (q) {
+	if (is_valid_queue(q)) {
 		guard(spinlock)(&q->owner_lock);
 		if (q->owner == client) {
 			/* found */
 			q->klocked = 1;
-			queue_list[id] = NULL;
+			queue_list[id] = QPTR_DELETING;
 			num_queues--;
 			return q;
 		}
 	}
 	return NULL;
+}
+
+static void queue_list_clear(struct snd_seq_queue *q)
+{
+	int idx;
+
+	guard(spinlock_irqsave)(&queue_list_lock);
+	idx = q->queue;
+	if (idx >= 0 && queue_list[idx] == QPTR_DELETING) {
+		queue_list[idx] = NULL;
+		q->queue = -1;
+	}
 }
 
 /*----------------------------------------------------------------*/
@@ -89,7 +108,7 @@ static struct snd_seq_queue *queue_new(int owner, int locked)
 {
 	struct snd_seq_queue *q;
 
-	q = kzalloc(sizeof(*q), GFP_KERNEL);
+	q = kzalloc_obj(*q);
 	if (!q)
 		return NULL;
 
@@ -128,9 +147,10 @@ static void queue_delete(struct snd_seq_queue *q)
 	/* wait until access free */
 	snd_use_lock_sync(&q->use_lock);
 	/* release resources... */
+	snd_seq_timer_delete(&q->timer);
 	snd_seq_prioq_delete(&q->tickq);
 	snd_seq_prioq_delete(&q->timeq);
-	snd_seq_timer_delete(&q->timer);
+	queue_list_clear(q);
 
 	kfree(q);
 }
@@ -145,7 +165,7 @@ void snd_seq_queues_delete(void)
 
 	/* clear list */
 	for (i = 0; i < SNDRV_SEQ_MAX_QUEUES; i++) {
-		if (queue_list[i])
+		if (is_valid_queue(queue_list[i]))
 			queue_delete(queue_list[i]);
 	}
 }
@@ -200,8 +220,9 @@ struct snd_seq_queue *queueptr(int queueid)
 		return NULL;
 	guard(spinlock_irqsave)(&queue_list_lock);
 	q = queue_list[queueid];
-	if (q)
-		snd_use_lock_use(&q->use_lock);
+	if (!is_valid_queue(q))
+		return NULL;
+	snd_use_lock_use(&q->use_lock);
 	return q;
 }
 
@@ -211,8 +232,9 @@ struct snd_seq_queue *snd_seq_queue_find_name(char *name)
 	int i;
 
 	for (i = 0; i < SNDRV_SEQ_MAX_QUEUES; i++) {
-		struct snd_seq_queue *q __free(snd_seq_queue) = NULL;
-		q = queueptr(i);
+		struct snd_seq_queue *q __free(snd_seq_queue) =
+			queueptr(i);
+
 		if (q) {
 			if (strncmp(q->name, name, sizeof(q->name)) == 0)
 				return no_free_ptr(q);
@@ -285,12 +307,13 @@ void snd_seq_check_queue(struct snd_seq_queue *q, int atomic, int hop)
 int snd_seq_enqueue_event(struct snd_seq_event_cell *cell, int atomic, int hop)
 {
 	int dest, err;
-	struct snd_seq_queue *q __free(snd_seq_queue) = NULL;
 
 	if (snd_BUG_ON(!cell))
 		return -EINVAL;
 	dest = cell->event.queue;	/* destination queue */
-	q = queueptr(dest);
+
+	struct snd_seq_queue *q __free(snd_seq_queue) =
+		queueptr(dest);
 	if (q == NULL)
 		return -EINVAL;
 	/* handle relative time stamps, convert them into absolute */
@@ -396,43 +419,6 @@ int snd_seq_queue_set_owner(int queueid, int client, int locked)
 
 /*----------------------------------------------------------------*/
 
-/* open timer -
- * q->use mutex should be down before calling this function to avoid
- * confliction with snd_seq_queue_use()
- */
-int snd_seq_queue_timer_open(int queueid)
-{
-	int result = 0;
-	struct snd_seq_queue *queue __free(snd_seq_queue) = NULL;
-	struct snd_seq_timer *tmr;
-
-	queue = queueptr(queueid);
-	if (queue == NULL)
-		return -EINVAL;
-	tmr = queue->timer;
-	result = snd_seq_timer_open(queue);
-	if (result < 0) {
-		snd_seq_timer_defaults(tmr);
-		result = snd_seq_timer_open(queue);
-	}
-	return result;
-}
-
-/* close timer -
- * q->use mutex should be down before calling this function
- */
-int snd_seq_queue_timer_close(int queueid)
-{
-	struct snd_seq_queue *queue __free(snd_seq_queue) = NULL;
-	int result = 0;
-
-	queue = queueptr(queueid);
-	if (queue == NULL)
-		return -EINVAL;
-	snd_seq_timer_close(queue);
-	return result;
-}
-
 /* change queue tempo and ppq */
 int snd_seq_queue_timer_set_tempo(int queueid, int client,
 				  struct snd_seq_queue_tempo *info)
@@ -479,9 +465,9 @@ static void queue_use(struct snd_seq_queue *queue, int client, int use)
  */
 int snd_seq_queue_use(int queueid, int client, int use)
 {
-	struct snd_seq_queue *queue __free(snd_seq_queue) = NULL;
+	struct snd_seq_queue *queue __free(snd_seq_queue) =
+		queueptr(queueid);
 
-	queue = queueptr(queueid);
 	if (queue == NULL)
 		return -EINVAL;
 	guard(mutex)(&queue->timer_mutex);
@@ -496,9 +482,9 @@ int snd_seq_queue_use(int queueid, int client, int use)
  */
 int snd_seq_queue_is_used(int queueid, int client)
 {
-	struct snd_seq_queue *q __free(snd_seq_queue) = NULL;
+	struct snd_seq_queue *q __free(snd_seq_queue) =
+		queueptr(queueid);
 
-	q = queueptr(queueid);
 	if (q == NULL)
 		return -EINVAL; /* invalid queue */
 	return test_bit(client, q->clients_bitmap) ? 1 : 0;
@@ -642,11 +628,11 @@ static void snd_seq_queue_process_event(struct snd_seq_queue *q,
  */
 int snd_seq_control_queue(struct snd_seq_event *ev, int atomic, int hop)
 {
-	struct snd_seq_queue *q __free(snd_seq_queue) = NULL;
-
 	if (snd_BUG_ON(!ev))
 		return -EINVAL;
-	q = queueptr(ev->data.queue.queue);
+
+	struct snd_seq_queue *q __free(snd_seq_queue) =
+		queueptr(ev->data.queue.queue);
 
 	if (q == NULL)
 		return -EINVAL;

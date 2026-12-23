@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: GPL-2.0-only
 // Copyright 2023 Google LLC
 // Authors: Ard Biesheuvel <ardb@google.com>
-//          Peter Collingbourne <pcc@google.com>
+//          Peter Collingbourne <peter@pcc.me.uk>
 
 #include <linux/elf.h>
 #include <linux/init.h>
@@ -55,9 +55,8 @@ void __init relocate_kernel(u64 offset)
 			place = (u64 *)(*relr + offset);
 			*place++ += offset;
 		} else {
-			for (u64 *p = place, r = *relr >> 1; r; p++, r >>= 1)
-				if (r & 1)
-					*p += offset;
+			for (u64 r = *relr >> 1; r; r &= r - 1)
+				place[__ffs(r)] += offset;
 			place += 63;
 		}
 	}

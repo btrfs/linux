@@ -1,7 +1,6 @@
 // SPDX-License-Identifier: GPL-2.0-only
 /* Copyright (c) 2021, Stephan Gerhold <stephan@gerhold.net> */
 #include <linux/kernel.h>
-#include <linux/mod_devicetable.h>
 #include <linux/module.h>
 #include <linux/platform_device.h>
 #include <linux/rpmsg.h>
@@ -115,12 +114,13 @@ static int rpmsg_wwan_ctrl_probe(struct rpmsg_device *rpdev)
 	struct rpmsg_wwan_dev *rpwwan;
 	struct wwan_port *port;
 	struct device *parent;
+	int ret;
 
 	parent = rpmsg_wwan_find_parent(&rpdev->dev);
 	if (!parent)
 		return -ENODEV;
 
-	rpwwan = devm_kzalloc(&rpdev->dev, sizeof(*rpwwan), GFP_KERNEL);
+	rpwwan = devm_kzalloc_obj(&rpdev->dev, *rpwwan);
 	if (!rpwwan)
 		return -ENOMEM;
 
@@ -128,12 +128,18 @@ static int rpmsg_wwan_ctrl_probe(struct rpmsg_device *rpdev)
 	dev_set_drvdata(&rpdev->dev, rpwwan);
 
 	/* Register as a wwan port, id.driver_data contains wwan port type */
-	port = wwan_create_port(parent, rpdev->id.driver_data,
-				&rpmsg_wwan_pops, NULL, rpwwan);
+	port = wwan_alloc_port(parent, rpdev->id.driver_data,
+			       &rpmsg_wwan_pops, NULL, rpwwan);
 	if (IS_ERR(port))
 		return PTR_ERR(port);
 
 	rpwwan->wwan_port = port;
+
+	ret = wwan_register_port(port);
+	if (ret) {
+		wwan_release_port(port);
+		return ret;
+	}
 
 	return 0;
 };

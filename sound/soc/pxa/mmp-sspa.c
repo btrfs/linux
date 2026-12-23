@@ -20,8 +20,8 @@
 #include <sound/initval.h>
 #include <sound/pcm_params.h>
 #include <sound/soc.h>
-#include <sound/pxa2xx-lib.h>
 #include <sound/dmaengine_pcm.h>
+#include "pxa2xx-lib.h"
 #include "mmp-sspa.h"
 
 /*
@@ -339,6 +339,10 @@ static int mmp_sspa_probe(struct snd_soc_dai *dai)
 		SNDRV_PCM_FMTBIT_S24_3LE | \
 		SNDRV_PCM_FMTBIT_S32_LE)
 
+static const u64 mmp_sspa_dai_selectable_formats =
+	SND_SOC_POSSIBLE_DAIFMT_I2S	|
+	SND_SOC_POSSIBLE_DAIFMT_NB_NF;
+
 static const struct snd_soc_dai_ops mmp_sspa_dai_ops = {
 	.probe		= mmp_sspa_probe,
 	.startup	= mmp_sspa_startup,
@@ -348,6 +352,8 @@ static const struct snd_soc_dai_ops mmp_sspa_dai_ops = {
 	.set_sysclk	= mmp_sspa_set_dai_sysclk,
 	.set_pll	= mmp_sspa_set_dai_pll,
 	.set_fmt	= mmp_sspa_set_dai_fmt,
+	.auto_selectable_formats	= &mmp_sspa_dai_selectable_formats,
+	.num_auto_selectable_formats	= 1,
 };
 
 static struct snd_soc_dai_driver mmp_sspa_dai = {
@@ -415,14 +421,20 @@ static int mmp_sspa_open(struct snd_soc_component *component,
 			 struct snd_pcm_substream *substream)
 {
 	struct sspa_priv *sspa = snd_soc_component_get_drvdata(component);
+	int ret;
 
-	pm_runtime_get_sync(component->dev);
+	ret = pm_runtime_get_sync(component->dev);
+	if (ret < 0) {
+		pm_runtime_put_noidle(component->dev);
+		return ret;
+	}
 
 	/* we can only change the settings if the port is not in use */
 	if ((__raw_readl(sspa->tx_base + SSPA_SP) & SSPA_SP_S_EN) ||
 	    (__raw_readl(sspa->rx_base + SSPA_SP) & SSPA_SP_S_EN)) {
 		dev_err(component->dev,
 			"can't change hardware dai format: stream is in use\n");
+		pm_runtime_put_sync(component->dev);
 		return -EBUSY;
 	}
 
@@ -468,8 +480,7 @@ static int asoc_mmp_sspa_probe(struct platform_device *pdev)
 	struct sspa_priv *sspa;
 	int ret;
 
-	sspa = devm_kzalloc(&pdev->dev,
-				sizeof(struct sspa_priv), GFP_KERNEL);
+	sspa = devm_kzalloc_obj(&pdev->dev, struct sspa_priv);
 	if (!sspa)
 		return -ENOMEM;
 
@@ -515,8 +526,8 @@ static int asoc_mmp_sspa_probe(struct platform_device *pdev)
 
 		sspa->sysclk = clk_get(NULL, "mmp-sysclk");
 		if (IS_ERR(sspa->sysclk)) {
-			clk_put(sspa->audio_clk);
-			return PTR_ERR(sspa->sysclk);
+			ret = PTR_ERR(sspa->sysclk);
+			goto err_sysclk;
 		}
 	}
 	platform_set_drvdata(pdev, sspa);
@@ -537,12 +548,20 @@ static int asoc_mmp_sspa_probe(struct platform_device *pdev)
 	ret = devm_snd_soc_register_component(&pdev->dev, &mmp_sspa_component,
 					      &mmp_sspa_dai, 1);
 	if (ret)
-		return ret;
+		goto err_reg;
 
 	pm_runtime_enable(&pdev->dev);
 	clk_prepare_enable(sspa->audio_clk);
 
 	return 0;
+
+err_reg:
+	if (pdev->dev.of_node)
+		return ret;
+	clk_put(sspa->sysclk);
+err_sysclk:
+	clk_put(sspa->audio_clk);
+	return ret;
 }
 
 static void asoc_mmp_sspa_remove(struct platform_device *pdev)

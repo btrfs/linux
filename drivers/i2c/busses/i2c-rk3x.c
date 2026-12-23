@@ -6,7 +6,6 @@
  * based on the patches by Rockchip Inc.
  */
 
-#include <linux/kernel.h>
 #include <linux/module.h>
 #include <linux/i2c.h>
 #include <linux/interrupt.h>
@@ -19,6 +18,7 @@
 #include <linux/of_irq.h>
 #include <linux/spinlock.h>
 #include <linux/clk.h>
+#include <linux/units.h>
 #include <linux/wait.h>
 #include <linux/mfd/syscon.h>
 #include <linux/regmap.h>
@@ -77,7 +77,6 @@ enum {
 
 /* Constants */
 #define WAIT_TIMEOUT      1000 /* ms */
-#define DEFAULT_SCL_RATE  (100 * 1000) /* Hz */
 
 /**
  * struct i2c_spec_values - I2C specification values for various modes
@@ -586,8 +585,8 @@ static int rk3x_i2c_v0_calc_timings(unsigned long clk_rate,
 		t->bus_freq_hz = I2C_MAX_FAST_MODE_FREQ;
 
 	/* prevent scl_rate_khz from becoming 0 */
-	if (WARN_ON(t->bus_freq_hz < 1000))
-		t->bus_freq_hz = 1000;
+	if (WARN_ON(t->bus_freq_hz < (1 * HZ_PER_KHZ)))
+		t->bus_freq_hz = 1 * HZ_PER_KHZ;
 
 	/*
 	 * min_low_ns:  The minimum number of ns we need to hold low to
@@ -623,8 +622,8 @@ static int rk3x_i2c_v0_calc_timings(unsigned long clk_rate,
 	min_total_ns = min_low_ns + min_high_ns;
 
 	/* Adjust to avoid overflow */
-	clk_rate_khz = DIV_ROUND_UP(clk_rate, 1000);
-	scl_rate_khz = t->bus_freq_hz / 1000;
+	clk_rate_khz = DIV_ROUND_UP(clk_rate, HZ_PER_KHZ);
+	scl_rate_khz = t->bus_freq_hz / HZ_PER_KHZ;
 
 	/*
 	 * We need the total div to be >= this number
@@ -765,8 +764,8 @@ static int rk3x_i2c_v1_calc_timings(unsigned long clk_rate,
 		t->bus_freq_hz = I2C_MAX_FAST_MODE_PLUS_FREQ;
 
 	/* prevent scl_rate_khz from becoming 0 */
-	if (WARN_ON(t->bus_freq_hz < 1000))
-		t->bus_freq_hz = 1000;
+	if (WARN_ON(t->bus_freq_hz < (1 * HZ_PER_KHZ)))
+		t->bus_freq_hz = 1 * HZ_PER_KHZ;
 
 	/*
 	 * min_low_ns: The minimum number of ns we need to hold low to
@@ -777,8 +776,8 @@ static int rk3x_i2c_v1_calc_timings(unsigned long clk_rate,
 	spec = rk3x_i2c_get_spec(t->bus_freq_hz);
 
 	/* calculate min-divh and min-divl */
-	clk_rate_khz = DIV_ROUND_UP(clk_rate, 1000);
-	scl_rate_khz = t->bus_freq_hz / 1000;
+	clk_rate_khz = DIV_ROUND_UP(clk_rate, HZ_PER_KHZ);
+	scl_rate_khz = t->bus_freq_hz / HZ_PER_KHZ;
 	min_total_div = DIV_ROUND_UP(clk_rate_khz, scl_rate_khz * 8);
 
 	min_high_ns = t->scl_rise_ns + spec->min_high_ns;
@@ -896,13 +895,12 @@ static void rk3x_i2c_adapt_div(struct rk3x_i2c *i2c, unsigned long clk_rate)
 
 	clk_disable(i2c->pclk);
 
-	t_low_ns = div_u64(((u64)calc.div_low + 1) * 8 * 1000000000, clk_rate);
-	t_high_ns = div_u64(((u64)calc.div_high + 1) * 8 * 1000000000,
-			    clk_rate);
+	t_low_ns = div_u64(8ULL * HZ_PER_GHZ * (calc.div_low + 1), clk_rate);
+	t_high_ns = div_u64(8ULL * HZ_PER_GHZ * (calc.div_high + 1), clk_rate);
 	dev_dbg(i2c->dev,
-		"CLK %lukhz, Req %uns, Act low %lluns high %lluns\n",
-		clk_rate / 1000,
-		1000000000 / t->bus_freq_hz,
+		"CLK %lukHz, Req %luns, Act low %lluns high %lluns\n",
+		clk_rate / HZ_PER_KHZ,
+		HZ_PER_GHZ / t->bus_freq_hz,
 		t_low_ns, t_high_ns);
 }
 
@@ -1096,7 +1094,7 @@ static int rk3x_i2c_xfer_common(struct i2c_adapter *adap,
 			time_left = wait_event_timeout(i2c->wait, !i2c->busy,
 						       msecs_to_jiffies(WAIT_TIMEOUT));
 		} else {
-			disable_irq(i2c->irq);
+			disable_irq_nosync(i2c->irq);
 			rk3x_i2c_start(i2c);
 
 			time_left = rk3x_i2c_wait_xfer_poll(i2c);
@@ -1244,7 +1242,7 @@ static int rk3x_i2c_probe(struct platform_device *pdev)
 	int irq;
 	unsigned long clk_rate;
 
-	i2c = devm_kzalloc(&pdev->dev, sizeof(struct rk3x_i2c), GFP_KERNEL);
+	i2c = devm_kzalloc_obj(&pdev->dev, struct rk3x_i2c);
 	if (!i2c)
 		return -ENOMEM;
 

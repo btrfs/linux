@@ -324,7 +324,7 @@ int snd_opl3_new(struct snd_card *card,
 	int err;
 
 	*ropl3 = NULL;
-	opl3 = kzalloc(sizeof(*opl3), GFP_KERNEL);
+	opl3 = kzalloc_obj(*opl3);
 	if (!opl3)
 		return -ENOMEM;
 
@@ -332,6 +332,9 @@ int snd_opl3_new(struct snd_card *card,
 	opl3->hardware = hardware;
 	spin_lock_init(&opl3->reg_lock);
 	spin_lock_init(&opl3->timer_lock);
+#if IS_ENABLED(CONFIG_SND_SEQUENCER)
+	spin_lock_init(&opl3->voice_lock);
+#endif
 
 	err = snd_device_new(card, SNDRV_DEV_CODEC, opl3, &ops);
 	if (err < 0) {

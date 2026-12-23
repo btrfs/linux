@@ -33,6 +33,7 @@
 #include "vmid.h"
 #include "reg_helper.h"
 #include "hw/clk_mgr.h"
+#include "hw/dccg.h"
 #include "dc_dmub_srv.h"
 #include "abm.h"
 #include "link_service.h"
@@ -87,12 +88,10 @@ int dcn21_init_sys_ctx(struct dce_hwseq *hws, struct dc *dc, struct dc_phy_addr_
 
 bool dcn21_s0i3_golden_init_wa(struct dc *dc)
 {
-	struct dce_hwseq *hws = dc->hwseq;
-	uint32_t value = 0;
+	if (dc->res_pool->dccg && dc->res_pool->dccg->funcs && dc->res_pool->dccg->funcs->is_s0i3_golden_init_wa_done)
+		return !dc->res_pool->dccg->funcs->is_s0i3_golden_init_wa_done(dc->res_pool->dccg);
 
-	value = REG_READ(MICROSECOND_TIME_BASE_DIV);
-
-	return value != 0x00120464;
+	return false;
 }
 
 void dcn21_exit_optimized_pwr_state(
@@ -137,6 +136,26 @@ void dcn21_PLAT_58856_wa(struct dc_state *context, struct pipe_ctx *pipe_ctx)
 	pipe_ctx->stream->dpms_off = true;
 }
 
+bool dcn21_dmub_cacp_set_pipe(struct abm *abm, uint32_t otg_inst,
+		uint32_t option, uint32_t panel_inst, uint32_t pwrseq_inst)
+{
+	union dmub_rb_cmd cmd;
+	struct dc_context *dc = abm->ctx;
+
+	memset(&cmd, 0, sizeof(cmd));
+	cmd.cacp_set_pipe.header.type = DMUB_CMD__CACP;
+	cmd.cacp_set_pipe.header.sub_type = DMUB_CMD__CACP_SET_PIPE;
+	cmd.cacp_set_pipe.cacp_set_pipe_data.otg_inst = (uint8_t)otg_inst;
+	cmd.cacp_set_pipe.cacp_set_pipe_data.pwrseq_inst = (uint8_t)pwrseq_inst;
+	cmd.cacp_set_pipe.cacp_set_pipe_data.set_pipe_option = (uint8_t)option;
+	cmd.cacp_set_pipe.cacp_set_pipe_data.panel_inst = (uint8_t)panel_inst;
+	cmd.cacp_set_pipe.header.payload_bytes = sizeof(struct dmub_cmd_cacp_set_pipe_data);
+
+	dc_wake_and_execute_dmub_cmd(dc, &cmd, DM_DMUB_WAIT_TYPE_WAIT);
+
+	return true;
+}
+
 bool dcn21_dmub_abm_set_pipe(struct abm *abm, uint32_t otg_inst,
 		uint32_t option, uint32_t panel_inst, uint32_t pwrseq_inst)
 {
@@ -147,10 +166,10 @@ bool dcn21_dmub_abm_set_pipe(struct abm *abm, uint32_t otg_inst,
 	memset(&cmd, 0, sizeof(cmd));
 	cmd.abm_set_pipe.header.type = DMUB_CMD__ABM;
 	cmd.abm_set_pipe.header.sub_type = DMUB_CMD__ABM_SET_PIPE;
-	cmd.abm_set_pipe.abm_set_pipe_data.otg_inst = otg_inst;
-	cmd.abm_set_pipe.abm_set_pipe_data.pwrseq_inst = pwrseq_inst;
-	cmd.abm_set_pipe.abm_set_pipe_data.set_pipe_option = option;
-	cmd.abm_set_pipe.abm_set_pipe_data.panel_inst = panel_inst;
+	cmd.abm_set_pipe.abm_set_pipe_data.otg_inst = (uint8_t)otg_inst;
+	cmd.abm_set_pipe.abm_set_pipe_data.pwrseq_inst = (uint8_t)pwrseq_inst;
+	cmd.abm_set_pipe.abm_set_pipe_data.set_pipe_option = (uint8_t)option;
+	cmd.abm_set_pipe.abm_set_pipe_data.panel_inst = (uint8_t)panel_inst;
 	cmd.abm_set_pipe.abm_set_pipe_data.ramping_boundary = ramping_boundary;
 	cmd.abm_set_pipe.header.payload_bytes = sizeof(struct dmub_cmd_abm_set_pipe_data);
 
@@ -178,49 +197,51 @@ static void dmub_abm_set_backlight(struct dc_context *dc, uint32_t backlight_pwm
 
 void dcn21_set_abm_immediate_disable(struct pipe_ctx *pipe_ctx)
 {
-	struct abm *abm = pipe_ctx->stream_res.abm;
-	uint32_t otg_inst = pipe_ctx->stream_res.tg->inst;
-	struct panel_cntl *panel_cntl = pipe_ctx->stream->link->panel_cntl;
+	struct set_abm_pipe_params params = {};
 	struct dmcu *dmcu = pipe_ctx->stream->ctx->dc->res_pool->dmcu;
+	struct dc_link *link = pipe_ctx->stream->link;
+	struct abm *abm = NULL;
 
-	// make a short term w/a for an issue that backlight ramping unexpectedly paused in the middle,
-	// will decouple backlight from ABM and redefine DMUB interface, then this w/a could be removed
-	if (pipe_ctx->stream->abm_level == 0 || pipe_ctx->stream->abm_level == ABM_LEVEL_IMMEDIATE_DISABLE) {
+	if (hwss_should_skip_abm_immediate_disable(pipe_ctx))
 		return;
-	}
 
 	if (dmcu) {
 		dce110_set_abm_immediate_disable(pipe_ctx);
 		return;
 	}
 
-	if (abm && panel_cntl) {
-		if (abm->funcs && abm->funcs->set_pipe_ex) {
-			abm->funcs->set_pipe_ex(abm, otg_inst, SET_ABM_PIPE_IMMEDIATELY_DISABLE,
-					panel_cntl->inst, panel_cntl->pwrseq_inst);
-		} else {
-			dcn21_dmub_abm_set_pipe(abm,
-						otg_inst,
-						SET_ABM_PIPE_IMMEDIATELY_DISABLE,
-						panel_cntl->inst,
-						panel_cntl->pwrseq_inst);
-		}
-		panel_cntl->funcs->store_backlight_level(panel_cntl);
+	if (!hwss_prepare_abm_set_pipe(pipe_ctx, &params))
+		return;
+
+	abm = params.abm;
+
+	if (abm->funcs && abm->funcs->set_pipe_ex) {
+		abm->funcs->set_pipe_ex(abm, params.otg_inst, SET_ABM_PIPE_IMMEDIATELY_DISABLE,
+				params.panel_inst, params.pwrseq_inst, params.abm_feature_support);
+	} else if (link->panel_config.cacp.cacp_supported) {
+		dcn21_dmub_cacp_set_pipe(abm, params.otg_inst, SET_CACP_PIPE_IMMEDIATELY_DISABLE,
+					params.panel_inst, params.pwrseq_inst);
+	} else {
+		dcn21_dmub_abm_set_pipe(abm,
+					params.otg_inst,
+					SET_ABM_PIPE_IMMEDIATELY_DISABLE,
+					params.panel_inst,
+					params.pwrseq_inst);
 	}
+	link->panel_cntl->funcs->store_backlight_level(link->panel_cntl);
 }
 
 void dcn21_set_pipe(struct pipe_ctx *pipe_ctx)
 {
-	struct abm *abm = pipe_ctx->stream_res.abm;
-	struct timing_generator *tg = pipe_ctx->stream_res.tg;
-	struct panel_cntl *panel_cntl = pipe_ctx->stream->link->panel_cntl;
+	struct set_abm_pipe_params params = {};
 	struct dmcu *dmcu = pipe_ctx->stream->ctx->dc->res_pool->dmcu;
-	uint32_t otg_inst;
+	struct dc_link *link = pipe_ctx->stream->link;
+	struct abm *abm = NULL;
 
-	if (!abm || !tg || !panel_cntl)
+	if (!hwss_prepare_abm_set_pipe(pipe_ctx, &params))
 		return;
 
-	otg_inst = tg->inst;
+	abm = params.abm;
 
 	if (dmcu) {
 		dce110_set_pipe(pipe_ctx);
@@ -229,15 +250,21 @@ void dcn21_set_pipe(struct pipe_ctx *pipe_ctx)
 
 	if (abm->funcs && abm->funcs->set_pipe_ex) {
 		abm->funcs->set_pipe_ex(abm,
-					otg_inst,
+					params.otg_inst,
 					SET_ABM_PIPE_NORMAL,
-					panel_cntl->inst,
-					panel_cntl->pwrseq_inst);
+					params.panel_inst,
+					params.pwrseq_inst,
+					params.abm_feature_support);
 	} else {
-			dcn21_dmub_abm_set_pipe(abm, otg_inst,
+
+		if (link->panel_config.cacp.cacp_supported)
+			dcn21_dmub_cacp_set_pipe(abm, params.otg_inst, SET_CACP_PIPE_NORMAL,
+					params.panel_inst, params.pwrseq_inst);
+		else
+			dcn21_dmub_abm_set_pipe(abm, params.otg_inst,
 				  SET_ABM_PIPE_NORMAL,
-				  panel_cntl->inst,
-				  panel_cntl->pwrseq_inst);
+				  params.panel_inst,
+				  params.pwrseq_inst);
 	}
 }
 
@@ -245,17 +272,16 @@ bool dcn21_set_backlight_level(struct pipe_ctx *pipe_ctx,
 	struct set_backlight_level_params *backlight_level_params)
 {
 	struct dc_context *dc = pipe_ctx->stream->ctx;
-	struct abm *abm = pipe_ctx->stream_res.abm;
-	struct timing_generator *tg = pipe_ctx->stream_res.tg;
-	struct panel_cntl *panel_cntl = pipe_ctx->stream->link->panel_cntl;
-	uint32_t otg_inst;
+	struct set_abm_pipe_params params = {};
 	uint32_t backlight_pwm_u16_16 = backlight_level_params->backlight_pwm_u16_16;
 	uint32_t frame_ramp = backlight_level_params->frame_ramp;
+	struct dc_link *link = pipe_ctx->stream->link;
+	struct abm *abm = NULL;
 
-	if (!abm || !tg || !panel_cntl)
+	if (!hwss_prepare_abm_set_pipe(pipe_ctx, &params))
 		return false;
 
-	otg_inst = tg->inst;
+	abm = params.abm;
 
 	if (dc->dc->res_pool->dmcu) {
 		dce110_set_backlight_level(pipe_ctx, backlight_level_params);
@@ -264,23 +290,30 @@ bool dcn21_set_backlight_level(struct pipe_ctx *pipe_ctx,
 
 	if (abm->funcs && abm->funcs->set_pipe_ex) {
 		abm->funcs->set_pipe_ex(abm,
-					otg_inst,
+					params.otg_inst,
 					SET_ABM_PIPE_NORMAL,
-					panel_cntl->inst,
-					panel_cntl->pwrseq_inst);
+					params.panel_inst,
+					params.pwrseq_inst,
+					params.abm_feature_support);
 	} else {
+		if (link->panel_config.cacp.cacp_supported)
+			dcn21_dmub_cacp_set_pipe(abm, params.otg_inst,
+					SET_CACP_PIPE_NORMAL,
+					params.panel_inst,
+					params.pwrseq_inst);
+		else
 			dcn21_dmub_abm_set_pipe(abm,
-				  otg_inst,
+				  params.otg_inst,
 				  SET_ABM_PIPE_NORMAL,
-				  panel_cntl->inst,
-				  panel_cntl->pwrseq_inst);
+				  params.panel_inst,
+				  params.pwrseq_inst);
 	}
 
 	if (abm->funcs && abm->funcs->set_backlight_level_pwm)
 		abm->funcs->set_backlight_level_pwm(abm, backlight_pwm_u16_16,
-			frame_ramp, 0, panel_cntl->inst);
+			frame_ramp, 0, params.panel_inst);
 	else
-		dmub_abm_set_backlight(dc, backlight_pwm_u16_16, frame_ramp, panel_cntl->inst);
+		dmub_abm_set_backlight(dc, backlight_pwm_u16_16, frame_ramp, params.panel_inst);
 
 	return true;
 }
@@ -288,7 +321,7 @@ bool dcn21_set_backlight_level(struct pipe_ctx *pipe_ctx,
 bool dcn21_is_abm_supported(struct dc *dc,
 		struct dc_state *context, struct dc_stream_state *stream)
 {
-	int i;
+	unsigned int i;
 
 	for (i = 0; i < dc->res_pool->pipe_count; i++) {
 		struct pipe_ctx *pipe_ctx = &context->res_ctx.pipe_ctx[i];

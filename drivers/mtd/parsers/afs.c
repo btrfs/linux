@@ -195,7 +195,7 @@ static int afs_parse_v1_partition(struct mtd_info *mtd,
 	for (i = 0; i < sizeof(iis.name); i++)
 		if (iis.name[i] == '\0')
 			break;
-	if (i > sizeof(iis.name))
+	if (i == sizeof(iis.name))
 		return -EINVAL;
 
 	part->name = kstrdup(iis.name, GFP_KERNEL);
@@ -235,6 +235,9 @@ static int afs_parse_v2_partition(struct mtd_info *mtd,
 	pr_debug("Parsing v2 partition @%08x-%08x\n",
 		 off, off + mtd->erasesize);
 
+	if (mtd->erasesize < sizeof(footer))
+		return -EINVAL;
+
 	/* First read the footer */
 	ptr = off + mtd->erasesize - sizeof(footer);
 	ret = mtd_read(mtd, ptr, sizeof(footer), &sz, (u_char *)footer);
@@ -245,6 +248,8 @@ static int afs_parse_v2_partition(struct mtd_info *mtd,
 	}
 	name = (char *) &footer[0];
 	version = footer[9];
+	if (footer[8] > mtd->erasesize - sizeof(footer))
+		return -EINVAL;
 	ptr = off + mtd->erasesize - sizeof(footer) - footer[8];
 
 	pr_debug("found image \"%s\", version %08x, info @%08x\n",
@@ -278,6 +283,8 @@ static int afs_parse_v2_partition(struct mtd_info *mtd,
 	entrypoint = imginfo[pad];
 	attributes = imginfo[pad+1];
 	region_count = imginfo[pad+2];
+	if (region_count > (ARRAY_SIZE(imginfo) - pad - 3) / 4)
+		return -EINVAL;
 	block_start = imginfo[20];
 	block_end = imginfo[21];
 
@@ -356,14 +363,21 @@ static int parse_afs_partitions(struct mtd_info *mtd,
 			ret = afs_parse_v1_partition(mtd, off, &parts[i]);
 			if (ret)
 				goto out_free_parts;
-			i++;
+			if (parts[i].name)
+				i++;
 		}
 		if (afs_is_v2(mtd, off)) {
 			ret = afs_parse_v2_partition(mtd, off, &parts[i]);
 			if (ret)
 				goto out_free_parts;
-			i++;
+			if (parts[i].name)
+				i++;
 		}
+	}
+
+	if (!i) {
+		kfree(parts);
+		return 0;
 	}
 
 	*pparts = parts;
@@ -379,7 +393,7 @@ out_free_parts:
 
 static const struct of_device_id mtd_parser_afs_of_match_table[] = {
 	{ .compatible = "arm,arm-firmware-suite" },
-	{},
+	{ }
 };
 MODULE_DEVICE_TABLE(of, mtd_parser_afs_of_match_table);
 

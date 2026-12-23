@@ -277,7 +277,7 @@ mlxsw_sp1_ptp_clock_init(struct mlxsw_sp *mlxsw_sp, struct device *dev)
 	struct mlxsw_sp1_ptp_clock *clock;
 	int err;
 
-	clock = kzalloc(sizeof(*clock), GFP_KERNEL);
+	clock = kzalloc_obj(*clock);
 	if (!clock)
 		return ERR_PTR(-ENOMEM);
 
@@ -446,7 +446,7 @@ mlxsw_sp2_ptp_clock_init(struct mlxsw_sp *mlxsw_sp, struct device *dev)
 	struct mlxsw_sp_ptp_clock *clock;
 	int err;
 
-	clock = kzalloc(sizeof(*clock), GFP_KERNEL);
+	clock = kzalloc_obj(*clock);
 	if (!clock)
 		return ERR_PTR(-ENOMEM);
 
@@ -524,7 +524,7 @@ mlxsw_sp1_ptp_unmatched_save(struct mlxsw_sp *mlxsw_sp,
 	struct mlxsw_sp1_ptp_unmatched *unmatched;
 	int err;
 
-	unmatched = kzalloc(sizeof(*unmatched), GFP_ATOMIC);
+	unmatched = kzalloc_obj(*unmatched, GFP_ATOMIC);
 	if (!unmatched)
 		return -ENOMEM;
 
@@ -572,6 +572,38 @@ mlxsw_sp1_ptp_unmatched_remove(struct mlxsw_sp *mlxsw_sp,
 			       mlxsw_sp1_ptp_unmatched_ht_params);
 }
 
+/* mlxsw_sp1_ptp_packet_finish() is reached both from the NAPI poll context
+ * (mlxsw_sp1_ptp_got_packet(), mlxsw_sp1_ptp_got_piece() and
+ * mlxsw_sp1_packet_timestamp()) and from process context, by way of the GC
+ * workqueue (mlxsw_sp1_ptp_ht_gc_collect() ->
+ * mlxsw_sp1_ptp_unmatched_finish()).
+ *
+ * mlxsw_sp_rx_listener_no_mark_func() ends in napi_gro_receive(), using the
+ * NAPI pointer that was placed in the SKB control block when the trapped
+ * packet was received in the NAPI context. That pointer may only be used
+ * from its own poll context, which this call site cannot guarantee.
+ *
+ * netif_receive_skb(), unlike napi_gro_receive(), can be called from outside
+ * of the NAPI instance's poll context. RX stats accounting and the skb->dev
+ * assignment are still preserved; the only change is the delivery call.
+ */
+static void mlxsw_sp1_ptp_rx_finish(struct mlxsw_sp_port *mlxsw_sp_port,
+				    struct sk_buff *skb)
+{
+	struct mlxsw_sp_port_pcpu_stats *pcpu_stats;
+
+	skb->dev = mlxsw_sp_port->dev;
+
+	pcpu_stats = this_cpu_ptr(mlxsw_sp_port->pcpu_stats);
+	u64_stats_update_begin(&pcpu_stats->syncp);
+	pcpu_stats->rx_packets++;
+	pcpu_stats->rx_bytes += skb->len;
+	u64_stats_update_end(&pcpu_stats->syncp);
+
+	skb->protocol = eth_type_trans(skb, skb->dev);
+	netif_receive_skb(skb);
+}
+
 /* This function is called in the following scenarios:
  *
  * 1) When a packet is matched with its timestamp.
@@ -600,7 +632,7 @@ static void mlxsw_sp1_ptp_packet_finish(struct mlxsw_sp *mlxsw_sp,
 	if (ingress) {
 		if (hwtstamps)
 			*skb_hwtstamps(skb) = *hwtstamps;
-		mlxsw_sp_rx_listener_no_mark_func(skb, local_port, mlxsw_sp);
+		mlxsw_sp1_ptp_rx_finish(mlxsw_sp_port, skb);
 	} else {
 		/* skb_tstamp_tx() allows hwtstamps to be NULL. */
 		skb_tstamp_tx(skb, hwtstamps);
@@ -1032,7 +1064,7 @@ struct mlxsw_sp_ptp_state *mlxsw_sp1_ptp_init(struct mlxsw_sp *mlxsw_sp)
 	if (err)
 		return ERR_PTR(err);
 
-	ptp_state = kzalloc(sizeof(*ptp_state), GFP_KERNEL);
+	ptp_state = kzalloc_obj(*ptp_state);
 	if (!ptp_state)
 		return ERR_PTR(-ENOMEM);
 	ptp_state->common.mlxsw_sp = mlxsw_sp;
@@ -1151,14 +1183,71 @@ mlxsw_sp1_ptp_get_message_types(const struct kernel_hwtstamp_config *config,
 	return 0;
 }
 
-static int mlxsw_sp1_ptp_mtpppc_update(struct mlxsw_sp_port *mlxsw_sp_port,
+static int mlxsw_sp1_ptp_mtpppc_enable(struct mlxsw_sp_port *mlxsw_sp_port,
 				       u16 ing_types, u16 egr_types)
+{
+	int err;
+
+	err = mlxsw_sp_parsing_depth_inc(mlxsw_sp_port->mlxsw_sp);
+	if (err) {
+		netdev_err(mlxsw_sp_port->dev, "Failed to increase parsing depth\n");
+		return err;
+	}
+
+	err = mlxsw_sp1_ptp_mtpppc_set(mlxsw_sp_port->mlxsw_sp,
+				       ing_types, egr_types);
+	if (err)
+		goto err_mtpppc_set;
+
+	return 0;
+
+err_mtpppc_set:
+	mlxsw_sp_parsing_depth_dec(mlxsw_sp_port->mlxsw_sp);
+	return err;
+}
+
+static int mlxsw_sp1_ptp_mtpppc_disable(struct mlxsw_sp_port *mlxsw_sp_port,
+					u16 orig_ing_types, u16 orig_egr_types)
+{
+	int err, rollback_err;
+
+	err = mlxsw_sp1_ptp_mtpppc_set(mlxsw_sp_port->mlxsw_sp, 0, 0);
+	if (err)
+		return err;
+
+	err = mlxsw_sp_parsing_depth_dec_try(mlxsw_sp_port->mlxsw_sp);
+	if (err)
+		goto err_parsing_depth_dec;
+
+	return 0;
+
+err_parsing_depth_dec:
+	rollback_err = mlxsw_sp1_ptp_mtpppc_set(mlxsw_sp_port->mlxsw_sp,
+						orig_ing_types,
+						orig_egr_types);
+	if (rollback_err)
+		netdev_err(mlxsw_sp_port->dev, "Failed to roll back timestamping configuration\n");
+
+	return err;
+}
+
+static int mlxsw_sp1_ptp_mtpppc_disable_teardown(struct mlxsw_sp *mlxsw_sp)
+{
+	int err;
+
+	err = mlxsw_sp1_ptp_mtpppc_set(mlxsw_sp, 0, 0);
+	mlxsw_sp_parsing_depth_dec(mlxsw_sp);
+	return err;
+}
+
+static int mlxsw_sp1_ptp_mtpppc_update(struct mlxsw_sp_port *mlxsw_sp_port,
+				       u16 ing_types, u16 egr_types,
+				       bool teardown)
 {
 	struct mlxsw_sp *mlxsw_sp = mlxsw_sp_port->mlxsw_sp;
 	struct mlxsw_sp_port *tmp;
 	u16 orig_ing_types = 0;
 	u16 orig_egr_types = 0;
-	int err;
 	int i;
 
 	/* MTPPPC configures timestamping globally, not per port. Find the
@@ -1176,18 +1265,19 @@ static int mlxsw_sp1_ptp_mtpppc_update(struct mlxsw_sp_port *mlxsw_sp_port,
 		}
 	}
 
-	if ((ing_types || egr_types) && !(orig_ing_types || orig_egr_types)) {
-		err = mlxsw_sp_parsing_depth_inc(mlxsw_sp);
-		if (err) {
-			netdev_err(mlxsw_sp_port->dev, "Failed to increase parsing depth");
-			return err;
-		}
-	}
-	if (!(ing_types || egr_types) && (orig_ing_types || orig_egr_types))
-		mlxsw_sp_parsing_depth_dec(mlxsw_sp);
+	if ((ing_types || egr_types) && !(orig_ing_types || orig_egr_types))
+		return mlxsw_sp1_ptp_mtpppc_enable(mlxsw_sp_port,
+						   ing_types, egr_types);
 
-	return mlxsw_sp1_ptp_mtpppc_set(mlxsw_sp_port->mlxsw_sp,
-				       ing_types, egr_types);
+	if (!(ing_types || egr_types) && (orig_ing_types || orig_egr_types)) {
+		if (teardown)
+			return mlxsw_sp1_ptp_mtpppc_disable_teardown(mlxsw_sp);
+		return mlxsw_sp1_ptp_mtpppc_disable(mlxsw_sp_port,
+						    orig_ing_types,
+						    orig_egr_types);
+	}
+
+	return mlxsw_sp1_ptp_mtpppc_set(mlxsw_sp, ing_types, egr_types);
 }
 
 static bool mlxsw_sp1_ptp_hwtstamp_enabled(struct mlxsw_sp_port *mlxsw_sp_port)
@@ -1205,13 +1295,15 @@ mlxsw_sp1_ptp_port_shaper_set(struct mlxsw_sp_port *mlxsw_sp_port, bool enable)
 	return mlxsw_reg_write(mlxsw_sp->core, MLXSW_REG(qeec), qeec_pl);
 }
 
-static int mlxsw_sp1_ptp_port_shaper_check(struct mlxsw_sp_port *mlxsw_sp_port)
+static int
+mlxsw_sp1_ptp_port_shaper_check(struct mlxsw_sp_port *mlxsw_sp_port,
+				bool hwtstamp_enabled)
 {
 	bool ptps = false;
 	int err, i;
 	u32 speed;
 
-	if (!mlxsw_sp1_ptp_hwtstamp_enabled(mlxsw_sp_port))
+	if (!hwtstamp_enabled)
 		return mlxsw_sp1_ptp_port_shaper_set(mlxsw_sp_port, false);
 
 	err = mlxsw_sp_port_speed_get(mlxsw_sp_port, &speed);
@@ -1237,12 +1329,17 @@ void mlxsw_sp1_ptp_shaper_work(struct work_struct *work)
 	mlxsw_sp_port = container_of(dwork, struct mlxsw_sp_port,
 				     ptp.shaper_dw);
 
-	if (!mlxsw_sp1_ptp_hwtstamp_enabled(mlxsw_sp_port))
-		return;
+	mutex_lock(&mlxsw_sp_port->ptp.shaper_lock);
 
-	err = mlxsw_sp1_ptp_port_shaper_check(mlxsw_sp_port);
+	if (!mlxsw_sp1_ptp_hwtstamp_enabled(mlxsw_sp_port))
+		goto out_unlock;
+
+	err = mlxsw_sp1_ptp_port_shaper_check(mlxsw_sp_port, true);
 	if (err)
 		netdev_err(mlxsw_sp_port->dev, "Failed to set up PTP shaper\n");
+
+out_unlock:
+	mutex_unlock(&mlxsw_sp_port->ptp.shaper_lock);
 }
 
 int mlxsw_sp1_ptp_hwtstamp_set(struct mlxsw_sp_port *mlxsw_sp_port,
@@ -1250,6 +1347,7 @@ int mlxsw_sp1_ptp_hwtstamp_set(struct mlxsw_sp_port *mlxsw_sp_port,
 			       struct netlink_ext_ack *extack)
 {
 	enum hwtstamp_rx_filters rx_filter;
+	bool orig_enabled;
 	u16 ing_types;
 	u16 egr_types;
 	int err;
@@ -1259,22 +1357,36 @@ int mlxsw_sp1_ptp_hwtstamp_set(struct mlxsw_sp_port *mlxsw_sp_port,
 	if (err)
 		return err;
 
-	err = mlxsw_sp1_ptp_mtpppc_update(mlxsw_sp_port, ing_types, egr_types);
+	mutex_lock(&mlxsw_sp_port->ptp.shaper_lock);
+
+	orig_enabled = mlxsw_sp1_ptp_hwtstamp_enabled(mlxsw_sp_port);
+
+	err = mlxsw_sp1_ptp_port_shaper_check(mlxsw_sp_port,
+					      ing_types || egr_types);
 	if (err)
-		return err;
+		goto out_unlock;
+
+	err = mlxsw_sp1_ptp_mtpppc_update(mlxsw_sp_port, ing_types, egr_types,
+					  false);
+	if (err)
+		goto err_mtpppc_update;
 
 	mlxsw_sp_port->ptp.hwtstamp_config = *config;
 	mlxsw_sp_port->ptp.ing_types = ing_types;
 	mlxsw_sp_port->ptp.egr_types = egr_types;
 
-	err = mlxsw_sp1_ptp_port_shaper_check(mlxsw_sp_port);
-	if (err)
-		return err;
-
 	/* Notify the caller what we are actually timestamping. */
 	config->rx_filter = rx_filter;
 
-	return 0;
+	goto out_unlock;
+
+err_mtpppc_update:
+	/* The port state is still the old one, put the shaper back to match. */
+	if (mlxsw_sp1_ptp_port_shaper_check(mlxsw_sp_port, orig_enabled))
+		netdev_err(mlxsw_sp_port->dev, "Failed to roll back PTP shaper\n");
+out_unlock:
+	mutex_unlock(&mlxsw_sp_port->ptp.shaper_lock);
+	return err;
 }
 
 int mlxsw_sp1_ptp_get_ts_info(struct mlxsw_sp *mlxsw_sp,
@@ -1293,6 +1405,20 @@ int mlxsw_sp1_ptp_get_ts_info(struct mlxsw_sp *mlxsw_sp,
 			   BIT(HWTSTAMP_FILTER_ALL);
 
 	return 0;
+}
+
+void mlxsw_sp1_ptp_hwtstamp_clr(struct mlxsw_sp_port *mlxsw_sp_port)
+{
+	struct mlxsw_sp *mlxsw_sp = mlxsw_sp_port->mlxsw_sp;
+
+	if (mlxsw_sp1_ptp_mtpppc_update(mlxsw_sp_port, 0, 0, true))
+		dev_err(mlxsw_sp->bus_info->dev, "Failed to update timestamping configuration\n");
+
+	/* The port is still in mlxsw_sp->ports[]. Make sure that other ports do
+	 * not take its stale state into account.
+	 */
+	mlxsw_sp_port->ptp.ing_types = 0;
+	mlxsw_sp_port->ptp.egr_types = 0;
 }
 
 struct mlxsw_sp_ptp_port_stat {
@@ -1358,7 +1484,7 @@ struct mlxsw_sp_ptp_state *mlxsw_sp2_ptp_init(struct mlxsw_sp *mlxsw_sp)
 	if (!MLXSW_CORE_RES_VALID(mlxsw_sp->core, FID))
 		return ERR_PTR(-EIO);
 
-	ptp_state = kzalloc(sizeof(*ptp_state), GFP_KERNEL);
+	ptp_state = kzalloc_obj(*ptp_state);
 	if (!ptp_state)
 		return ERR_PTR(-ENOMEM);
 
@@ -1592,8 +1718,10 @@ static int mlxsw_sp2_ptp_configure_port(struct mlxsw_sp_port *mlxsw_sp_port,
 	return 0;
 }
 
-static int mlxsw_sp2_ptp_deconfigure_port(struct mlxsw_sp_port *mlxsw_sp_port,
-					  struct kernel_hwtstamp_config new_config)
+static int
+mlxsw_sp2_ptp_deconfigure_port(struct mlxsw_sp_port *mlxsw_sp_port,
+			       struct kernel_hwtstamp_config new_config,
+			       bool teardown)
 {
 	struct mlxsw_sp2_ptp_state *ptp_state;
 	int err;
@@ -1604,8 +1732,14 @@ static int mlxsw_sp2_ptp_deconfigure_port(struct mlxsw_sp_port *mlxsw_sp_port,
 		return 0;
 
 	err = mlxsw_sp2_ptp_disable(mlxsw_sp_port->mlxsw_sp, new_config);
-	if (err)
+	if (err) {
+		if (teardown) {
+			dev_err(mlxsw_sp_port->mlxsw_sp->bus_info->dev, "Failed to disable timestamping\n");
+			return 0;
+		}
+
 		goto err_ptp_disable;
+	}
 
 	return 0;
 
@@ -1614,11 +1748,12 @@ err_ptp_disable:
 	return err;
 }
 
-int mlxsw_sp2_ptp_hwtstamp_set(struct mlxsw_sp_port *mlxsw_sp_port,
-			       struct kernel_hwtstamp_config *config,
-			       struct netlink_ext_ack *extack)
+static int __mlxsw_sp2_ptp_hwtstamp_set(struct mlxsw_sp_port *mlxsw_sp_port,
+					struct kernel_hwtstamp_config *config,
+					bool teardown,
+					struct netlink_ext_ack *extack)
 {
-	struct kernel_hwtstamp_config new_config;
+	struct kernel_hwtstamp_config new_config = {};
 	struct mlxsw_sp2_ptp_state *ptp_state;
 	enum hwtstamp_rx_filters rx_filter;
 	u16 new_ing_types, new_egr_types;
@@ -1646,7 +1781,8 @@ int mlxsw_sp2_ptp_hwtstamp_set(struct mlxsw_sp_port *mlxsw_sp_port,
 		if (err)
 			goto err_configure_port;
 	} else if (!new_ing_types && !new_egr_types && ptp_enabled) {
-		err = mlxsw_sp2_ptp_deconfigure_port(mlxsw_sp_port, new_config);
+		err = mlxsw_sp2_ptp_deconfigure_port(mlxsw_sp_port, new_config,
+						     teardown);
 		if (err)
 			goto err_deconfigure_port;
 	}
@@ -1665,6 +1801,21 @@ err_configure_port:
 err_get_message_types:
 	mutex_unlock(&ptp_state->lock);
 	return err;
+}
+
+int mlxsw_sp2_ptp_hwtstamp_set(struct mlxsw_sp_port *mlxsw_sp_port,
+			       struct kernel_hwtstamp_config *config,
+			       struct netlink_ext_ack *extack)
+{
+	return __mlxsw_sp2_ptp_hwtstamp_set(mlxsw_sp_port, config, false,
+					    extack);
+}
+
+void mlxsw_sp2_ptp_hwtstamp_clr(struct mlxsw_sp_port *mlxsw_sp_port)
+{
+	struct kernel_hwtstamp_config config = {};
+
+	__mlxsw_sp2_ptp_hwtstamp_set(mlxsw_sp_port, &config, true, NULL);
 }
 
 int mlxsw_sp2_ptp_get_ts_info(struct mlxsw_sp *mlxsw_sp,

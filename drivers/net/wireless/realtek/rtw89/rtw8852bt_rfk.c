@@ -4074,7 +4074,7 @@ static bool _set_s0_arfc18(struct rtw89_dev *rtwdev, u32 val)
 	return !!ret;
 }
 
-static void _lck_check(struct rtw89_dev *rtwdev)
+void rtw8852bt_lck_check(struct rtw89_dev *rtwdev)
 {
 	u32 tmp;
 
@@ -4132,7 +4132,7 @@ static void _set_ch(struct rtw89_dev *rtwdev, u32 val)
 	timeout = _set_s0_arfc18(rtwdev, val);
 	rtw89_write_rf(rtwdev, RF_PATH_A, RR_LDO, RFREG_MASK, bak);
 	if (!timeout)
-		_lck_check(rtwdev);
+		rtw8852bt_lck_check(rtwdev);
 }
 
 static void _ch_setting(struct rtw89_dev *rtwdev, enum rtw89_rf_path path,
@@ -4234,10 +4234,14 @@ void rtw8852bt_set_channel_rf(struct rtw89_dev *rtwdev,
 
 void rtw8852bt_mcc_get_ch_info(struct rtw89_dev *rtwdev, enum rtw89_phy_idx phy_idx)
 {
-	const struct rtw89_chan *chan = rtw89_mgnt_chan_get(rtwdev, 0);
 	struct rtw89_rfk_mcc_info_data *rfk_mcc = rtwdev->rfk_mcc.data;
 	struct rtw89_rfk_chan_desc desc[__RTW89_RFK_CHS_NR_V0] = {};
+	struct rtw89_entity_conf conf;
+	const struct rtw89_chan *chan;
 	u8 idx;
+
+	rtw89_entity_get_conf(rtwdev, &conf);
+	chan = conf.chans[0];
 
 	for (idx = 0; idx < ARRAY_SIZE(desc); idx++) {
 		struct rtw89_rfk_chan_desc *p = &desc[idx];

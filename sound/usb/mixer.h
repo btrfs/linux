@@ -2,9 +2,24 @@
 #ifndef __USBMIXER_H
 #define __USBMIXER_H
 
+#include <linux/bits.h>
 #include <sound/info.h>
 
 struct media_mixer_ctl;
+
+enum {
+	USB_MIXER_RANGE_MIN = BIT(0),
+	USB_MIXER_RANGE_MAX = BIT(1),
+	USB_MIXER_RANGE_RES = BIT(2),
+};
+
+struct usb_mixer_range {
+	const char *name;	/* ALSA control name pattern, otherwise iface/unit */
+	unsigned int flags;
+	int min, max, res;
+	u8 iface;
+	u8 unit;
+};
 
 struct usbmix_connector_map {
 	u8 id;
@@ -18,12 +33,18 @@ struct usb_mixer_interface {
 	struct usb_host_interface *hostif;
 	struct list_head list;
 	unsigned int ignore_ctl_error;
+	struct mutex lock; /* lock for feature unit callbacks */
+	/* UAC2 status interrupt endpoint; owned by mixer.c */
 	struct urb *urb;
 	/* array[MAX_ID_ELEMS], indexed by unit id */
 	struct usb_mixer_elem_list **id_elems;
 
 	/* the usb audio specification version this interface complies to */
 	int protocol;
+
+	/* parsed mixer range overrides for this interface */
+	struct usb_mixer_range *range_overrides;
+	unsigned int num_range_overrides;
 
 	/* optional connector delegation map */
 	const struct usbmix_connector_map *connector_map;
@@ -42,9 +63,10 @@ struct usb_mixer_interface {
 	void *private_data;
 	void (*private_free)(struct usb_mixer_interface *mixer);
 	void (*private_suspend)(struct usb_mixer_interface *mixer);
+	int (*private_resume)(struct usb_mixer_interface *mixer);
 };
 
-#define MAX_CHANNELS	16	/* max logical channels */
+#define MAX_CHANNELS	64	/* max logical channels */
 
 enum {
 	USB_MIXER_BOOLEAN,
@@ -81,21 +103,29 @@ struct usb_mixer_elem_list {
 struct usb_mixer_elem_info {
 	struct usb_mixer_elem_list head;
 	unsigned int control;	/* CS or ICN (high byte) */
-	unsigned int cmask; /* channel mask bitmap: 0 = master */
+	u64 cmask; /* channel mask bitmap: 0 = master */
 	unsigned int idx_off; /* Control index offset */
-	unsigned int ch_readonly;
-	unsigned int master_readonly;
+	u64 ch_readonly;
+	bool master_readonly;
 	int channels;
 	int val_type;
 	int min, max, res;
 	int max_exposed; /* control API exposes the value in 0..max_exposed */
 	int dBmin, dBmax;
-	int cached;
+	DECLARE_BITMAP(cached, MAX_CHANNELS + 1);
 	int cache_val[MAX_CHANNELS];
 	u8 initialized;
 	u8 min_mute;
+	u8 get_cur_broken;
+	u8 num_outputs;
+	bool v2_mixer;
+	bool is_feature_unit;
 	void *private_data;
 };
+
+bool snd_usb_mixer_range_matches(struct usb_mixer_elem_info *cval,
+				 struct snd_kcontrol *kctl,
+				 const struct usb_mixer_range *range);
 
 int snd_usb_create_mixer(struct snd_usb_audio *chip, int ctrlif);
 void snd_usb_mixer_disconnect(struct usb_mixer_interface *mixer);
@@ -107,10 +137,11 @@ int snd_usb_mixer_set_ctl_value(struct usb_mixer_elem_info *cval,
 
 int snd_usb_mixer_add_list(struct usb_mixer_elem_list *list,
 			   struct snd_kcontrol *kctl,
-			   bool is_std_info);
+			   bool is_std_info,
+			   bool look_for_empty);
 
 #define snd_usb_mixer_add_control(list, kctl) \
-	snd_usb_mixer_add_list(list, kctl, true)
+	snd_usb_mixer_add_list(list, kctl, true, true)
 
 void snd_usb_mixer_elem_init_std(struct usb_mixer_elem_list *list,
 				 struct usb_mixer_interface *mixer,

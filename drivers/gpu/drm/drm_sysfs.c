@@ -64,11 +64,6 @@ static struct device_type drm_sysfs_device_connector = {
 struct class *drm_class;
 
 #ifdef CONFIG_ACPI
-static bool drm_connector_acpi_bus_match(struct device *dev)
-{
-	return dev->type == &drm_sysfs_device_connector;
-}
-
 static struct acpi_device *drm_connector_acpi_find_companion(struct device *dev)
 {
 	struct drm_connector *connector = to_drm_connector(dev);
@@ -76,20 +71,19 @@ static struct acpi_device *drm_connector_acpi_find_companion(struct device *dev)
 	return to_acpi_device_node(connector->fwnode);
 }
 
-static struct acpi_bus_type drm_connector_acpi_bus = {
-	.name = "drm_connector",
-	.match = drm_connector_acpi_bus_match,
+static struct acpi_dev_type drm_connector_acpi_dev_type = {
+	.dev_type = &drm_sysfs_device_connector,
 	.find_companion = drm_connector_acpi_find_companion,
 };
 
 static void drm_sysfs_acpi_register(void)
 {
-	register_acpi_bus_type(&drm_connector_acpi_bus);
+	register_acpi_dev_type(&drm_connector_acpi_dev_type);
 }
 
 static void drm_sysfs_acpi_unregister(void)
 {
-	unregister_acpi_bus_type(&drm_connector_acpi_bus);
+	unregister_acpi_dev_type(&drm_connector_acpi_dev_type);
 }
 #else
 static void drm_sysfs_acpi_register(void) { }
@@ -349,7 +343,7 @@ int drm_sysfs_connector_add(struct drm_connector *connector)
 	if (connector->kdev)
 		return 0;
 
-	kdev = kzalloc(sizeof(*kdev), GFP_KERNEL);
+	kdev = kzalloc_obj(*kdev);
 	if (!kdev)
 		return -ENOMEM;
 
@@ -554,7 +548,7 @@ struct device *drm_sysfs_minor_alloc(struct drm_minor *minor)
 	struct device *kdev;
 	int r;
 
-	kdev = kzalloc(sizeof(*kdev), GFP_KERNEL);
+	kdev = kzalloc_obj(*kdev);
 	if (!kdev)
 		return ERR_PTR(-ENOMEM);
 
@@ -589,35 +583,3 @@ err_free:
 	put_device(kdev);
 	return ERR_PTR(r);
 }
-
-/**
- * drm_class_device_register - register new device with the DRM sysfs class
- * @dev: device to register
- *
- * Registers a new &struct device within the DRM sysfs class. Essentially only
- * used by ttm to have a place for its global settings. Drivers should never use
- * this.
- */
-int drm_class_device_register(struct device *dev)
-{
-	if (!drm_class || IS_ERR(drm_class))
-		return -ENOENT;
-
-	dev->class = drm_class;
-	return device_register(dev);
-}
-EXPORT_SYMBOL_GPL(drm_class_device_register);
-
-/**
- * drm_class_device_unregister - unregister device with the DRM sysfs class
- * @dev: device to unregister
- *
- * Unregisters a &struct device from the DRM sysfs class. Essentially only used
- * by ttm to have a place for its global settings. Drivers should never use
- * this.
- */
-void drm_class_device_unregister(struct device *dev)
-{
-	return device_unregister(dev);
-}
-EXPORT_SYMBOL_GPL(drm_class_device_unregister);

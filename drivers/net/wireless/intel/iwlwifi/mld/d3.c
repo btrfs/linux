@@ -1,10 +1,11 @@
 // SPDX-License-Identifier: GPL-2.0 OR BSD-3-Clause
 /*
- * Copyright (C) 2024-2025 Intel Corporation
+ * Copyright (C) 2024-2026 Intel Corporation
  */
 #include "mld.h"
 
 #include "d3.h"
+#include "tx.h"
 #include "power.h"
 #include "hcmd.h"
 #include "iface.h"
@@ -43,6 +44,18 @@ struct iwl_mld_resume_key_iter_data {
 	struct iwl_mld_wowlan_status *wowlan_status;
 };
 
+struct iwl_mld_rsc_resume_iter_data {
+	struct iwl_mld *mld;
+	const struct iwl_wowlan_all_rsc_tsc_v5 *notif;
+	int queue;
+};
+
+struct iwl_mld_validate_keys_iter_data {
+	struct iwl_mld *mld;
+	const struct iwl_wowlan_info_notif *notif;
+	bool missing_key_status;
+};
+
 struct iwl_mld_suspend_key_iter_data {
 	struct iwl_wowlan_rsc_tsc_params_cmd *rsc;
 	bool have_rsc;
@@ -51,7 +64,41 @@ struct iwl_mld_suspend_key_iter_data {
 	__le32 gtk_cipher;
 	__le32 igtk_cipher;
 	__le32 bigtk_cipher;
+	__le32 cigtk_cipher;
 };
+
+struct iwl_mld_wake_pkt_iter_data {
+	bool multicast;
+	u32 ivlen;
+	u32 icvlen;
+};
+
+/* CIP is set both on a CIGTK and on a pairwise key that protects control
+ * frames in addition to data
+ */
+static bool iwl_mld_is_cigtk(const struct ieee80211_key_conf *key)
+{
+	return !(key->flags & IEEE80211_KEY_FLAG_PAIRWISE) &&
+	       key->flags & IEEE80211_KEY_FLAG_CIP;
+}
+
+static void
+iwl_mld_wake_pkt_key_iter(struct ieee80211_hw *hw, struct ieee80211_vif *vif,
+			  struct ieee80211_sta *sta,
+			  struct ieee80211_key_conf *key, void *_data)
+{
+	bool is_group_key = !(key->flags & IEEE80211_KEY_FLAG_PAIRWISE);
+	struct iwl_mld_wake_pkt_iter_data *data = _data;
+
+	/* ignore anything that is not a PTK / GTK */
+	if (key->keyidx > 3 || iwl_mld_is_cigtk(key))
+		return;
+	if (is_group_key != data->multicast)
+		return;
+
+	data->ivlen = key->iv_len;
+	data->icvlen = key->icv_len;
+}
 
 struct iwl_mld_mcast_key_data {
 	u8 key[WOWLAN_KEY_MAX_SIZE];
@@ -92,8 +139,7 @@ struct iwl_mld_wowlan_mlo_key {
  * @gtk: data of the last two used gtk's by the FW upon resume
  * @igtk: data of the last used igtk by the FW upon resume
  * @bigtk: data of the last two used gtk's by the FW upon resume
- * @ptk: last seq numbers per tid passed by the FW,
- *	holds both in tkip and aes formats
+ * @cigtk: data of the last two used cigtk's by the FW upon resume
  * @num_mlo_keys: number of &struct iwl_mld_wowlan_mlo_key structs
  * @mlo_keys: array of MLO keys
  */
@@ -110,11 +156,7 @@ struct iwl_mld_wowlan_status {
 	struct iwl_mld_mcast_key_data gtk[WOWLAN_GTK_KEYS_NUM];
 	struct iwl_mld_mcast_key_data igtk;
 	struct iwl_mld_mcast_key_data bigtk[WOWLAN_BIGTK_KEYS_NUM];
-	struct {
-		struct ieee80211_key_seq aes_seq[IWL_MAX_TID_COUNT];
-		struct ieee80211_key_seq tkip_seq[IWL_MAX_TID_COUNT];
-
-	} ptk;
+	struct iwl_mld_mcast_key_data cigtk[WOWLAN_CIGTK_KEYS_NUM];
 
 	int num_mlo_keys;
 	struct iwl_mld_wowlan_mlo_key mlo_keys[WOWLAN_MAX_MLO_KEYS];
@@ -256,33 +298,9 @@ iwl_mld_le64_to_aes_seq(__le64 le_pn, struct ieee80211_key_seq *seq)
 }
 
 static void
-iwl_mld_convert_gtk_resume_seq(struct iwl_mld_mcast_key_data *gtk_data,
-			       const struct iwl_wowlan_all_rsc_tsc_v5 *sc,
-			       int rsc_idx)
-{
-	struct ieee80211_key_seq *aes_seq = gtk_data->gtk.aes_seq;
-	struct ieee80211_key_seq *tkip_seq = gtk_data->gtk.tkip_seq;
-
-	if (rsc_idx >= ARRAY_SIZE(sc->mcast_rsc))
-		return;
-
-	/* We store both the TKIP and AES representations coming from the
-	 * FW because we decode the data from there before we iterate
-	 * the keys and know which type is used.
-	 */
-	for (int tid = 0; tid < IWL_MAX_TID_COUNT; tid++) {
-		iwl_mld_le64_to_tkip_seq(sc->mcast_rsc[rsc_idx][tid],
-					 &tkip_seq[tid]);
-		iwl_mld_le64_to_aes_seq(sc->mcast_rsc[rsc_idx][tid],
-					&aes_seq[tid]);
-	}
-}
-
-static void
 iwl_mld_convert_gtk_resume_data(struct iwl_mld *mld,
 				struct iwl_mld_wowlan_status *wowlan_status,
-				const struct iwl_wowlan_gtk_status *gtk_data,
-				const struct iwl_wowlan_all_rsc_tsc_v5 *sc)
+				const struct iwl_wowlan_gtk_status *gtk_data)
 {
 	int status_idx = 0;
 
@@ -292,7 +310,6 @@ iwl_mld_convert_gtk_resume_data(struct iwl_mld *mld,
 
 	for (int notif_idx = 0; notif_idx < ARRAY_SIZE(wowlan_status->gtk);
 	     notif_idx++) {
-		int rsc_idx;
 		u8 key_status = gtk_data[notif_idx].key_status;
 
 		if (!key_status)
@@ -305,14 +322,6 @@ iwl_mld_convert_gtk_resume_data(struct iwl_mld *mld,
 		wowlan_status->gtk[status_idx].id =
 			wowlan_status->gtk[status_idx].flags &
 			IWL_WOWLAN_GTK_IDX_MASK;
-		/* The rsc for both gtk keys are stored in gtk[0]->sc->mcast_rsc
-		 * The gtk ids can be any two numbers between 0 and 3,
-		 * the id_map maps between the key id and the index in sc->mcast
-		 */
-		rsc_idx =
-			sc->mcast_key_id_map[wowlan_status->gtk[status_idx].id];
-		iwl_mld_convert_gtk_resume_seq(&wowlan_status->gtk[status_idx],
-					       sc, rsc_idx);
 
 		if (key_status == IWL_WOWLAN_STATUS_NEW_KEY) {
 			memcpy(wowlan_status->gtk[status_idx].key,
@@ -340,22 +349,6 @@ iwl_mld_convert_gtk_resume_data(struct iwl_mld *mld,
 }
 
 static void
-iwl_mld_convert_ptk_resume_seq(struct iwl_mld *mld,
-			       struct iwl_mld_wowlan_status *wowlan_status,
-			       const struct iwl_wowlan_all_rsc_tsc_v5 *sc)
-{
-	struct ieee80211_key_seq *aes_seq = wowlan_status->ptk.aes_seq;
-	struct ieee80211_key_seq *tkip_seq = wowlan_status->ptk.tkip_seq;
-
-	BUILD_BUG_ON(ARRAY_SIZE(sc->ucast_rsc) != IWL_MAX_TID_COUNT);
-
-	for (int tid = 0; tid < IWL_MAX_TID_COUNT; tid++) {
-		iwl_mld_le64_to_aes_seq(sc->ucast_rsc[tid], &aes_seq[tid]);
-		iwl_mld_le64_to_tkip_seq(sc->ucast_rsc[tid], &tkip_seq[tid]);
-	}
-}
-
-static void
 iwl_mld_convert_mcast_ipn(struct iwl_mld_mcast_key_data *key_status,
 			  const struct iwl_wowlan_igtk_status *key)
 {
@@ -377,70 +370,42 @@ iwl_mld_convert_mcast_ipn(struct iwl_mld_mcast_key_data *key_status,
 	}
 }
 
+/* Convert the IGTK/BIGTK/CIGTK material of the notification, they all use the
+ * same format and only differ in the base key index.
+ */
 static void
-iwl_mld_convert_igtk_resume_data(struct iwl_mld_wowlan_status *wowlan_status,
-				 const struct iwl_wowlan_igtk_status *igtk)
-{
-	if (!igtk->key_status)
-		return;
-
-	BUILD_BUG_ON(sizeof(wowlan_status->igtk.key) < sizeof(igtk->key));
-
-	wowlan_status->igtk.len = igtk->key_len;
-	wowlan_status->igtk.flags = igtk->key_flags;
-	wowlan_status->igtk.id =
-		u32_get_bits(igtk->key_flags,
-			     IWL_WOWLAN_IGTK_BIGTK_IDX_MASK) +
-		WOWLAN_IGTK_MIN_INDEX;
-
-	if (igtk->key_status == IWL_WOWLAN_STATUS_NEW_KEY)
-		memcpy(wowlan_status->igtk.key, igtk->key, sizeof(igtk->key));
-	else
-		/* If the key status is WOWLAN_STATUS_OLD_KEY, it indicates
-		 * that no key material is present. Set the key length to 0
-		 * as an indication.
-		 */
-		wowlan_status->igtk.len = 0;
-
-	iwl_mld_convert_mcast_ipn(&wowlan_status->igtk, igtk);
-}
-
-static void
-iwl_mld_convert_bigtk_resume_data(struct iwl_mld_wowlan_status *wowlan_status,
-				  const struct iwl_wowlan_igtk_status *bigtk)
+iwl_mld_convert_mcast_keys_resume_data(struct iwl_mld_mcast_key_data *key_data,
+				       const struct iwl_wowlan_igtk_status *keys,
+				       int num_keys, u8 min_key_idx)
 {
 	int status_idx = 0;
 
-	BUILD_BUG_ON(ARRAY_SIZE(wowlan_status->bigtk) < WOWLAN_BIGTK_KEYS_NUM);
-
-	for (int notif_idx = 0; notif_idx < WOWLAN_BIGTK_KEYS_NUM;
-	     notif_idx++) {
-		if (!bigtk[notif_idx].key_status)
+	for (int notif_idx = 0; notif_idx < num_keys; notif_idx++) {
+		if (!keys[notif_idx].key_status)
 			continue;
 
-		wowlan_status->bigtk[status_idx].len = bigtk[notif_idx].key_len;
-		wowlan_status->bigtk[status_idx].flags =
-			bigtk[notif_idx].key_flags;
-		wowlan_status->bigtk[status_idx].id =
-			u32_get_bits(bigtk[notif_idx].key_flags,
+		key_data[status_idx].len = keys[notif_idx].key_len;
+		key_data[status_idx].flags = keys[notif_idx].key_flags;
+		key_data[status_idx].id =
+			u32_get_bits(keys[notif_idx].key_flags,
 				     IWL_WOWLAN_IGTK_BIGTK_IDX_MASK)
-			+ WOWLAN_BIGTK_MIN_INDEX;
+			+ min_key_idx;
 
-		BUILD_BUG_ON(sizeof(wowlan_status->bigtk[status_idx].key) <
-			     sizeof(bigtk[notif_idx].key));
-		if (bigtk[notif_idx].key_status == IWL_WOWLAN_STATUS_NEW_KEY)
-			memcpy(wowlan_status->bigtk[status_idx].key,
-			       bigtk[notif_idx].key,
-			       sizeof(bigtk[notif_idx].key));
+		BUILD_BUG_ON(sizeof(key_data[status_idx].key) <
+			     sizeof(keys[notif_idx].key));
+		if (keys[notif_idx].key_status == IWL_WOWLAN_STATUS_NEW_KEY)
+			memcpy(key_data[status_idx].key,
+			       keys[notif_idx].key,
+			       sizeof(keys[notif_idx].key));
 		else
 			/* If the key status is WOWLAN_STATUS_OLD_KEY, it
 			 * indicates that no key material is present. Set the
 			 * key length to 0 as an indication.
 			 */
-			wowlan_status->bigtk[status_idx].len = 0;
+			key_data[status_idx].len = 0;
 
-		iwl_mld_convert_mcast_ipn(&wowlan_status->bigtk[status_idx],
-					  &bigtk[notif_idx]);
+		iwl_mld_convert_mcast_ipn(&key_data[status_idx],
+					  &keys[notif_idx]);
 		status_idx++;
 	}
 }
@@ -482,98 +447,72 @@ iwl_mld_convert_mlo_keys(struct iwl_mld *mld,
 }
 
 static void
-iwl_mld_convert_wowlan_notif_v5(const struct iwl_wowlan_info_notif_v5 *notif_v5,
+iwl_mld_convert_wowlan_notif_v6(const struct iwl_wowlan_info_notif_v6 *notif_v6,
 				struct iwl_wowlan_info_notif *notif)
 {
-	/* Convert GTK from v3 to the new format */
-	BUILD_BUG_ON(ARRAY_SIZE(notif->gtk) != ARRAY_SIZE(notif_v5->gtk));
+	/* v6 is identical to the new format, except that it has no CIGTK */
+	BUILD_BUG_ON(sizeof(notif->gtk) != sizeof(notif_v6->gtk));
+	BUILD_BUG_ON(sizeof(notif->igtk) != sizeof(notif_v6->igtk));
+	BUILD_BUG_ON(sizeof(notif->bigtk) != sizeof(notif_v6->bigtk));
 
-	for (int i = 0; i < ARRAY_SIZE(notif_v5->gtk); i++) {
-		const struct iwl_wowlan_gtk_status_v3 *gtk_v3 = &notif_v5->gtk[i];
-		struct iwl_wowlan_gtk_status *gtk = &notif->gtk[i];
+	memcpy(notif->gtk, notif_v6->gtk, sizeof(notif_v6->gtk));
+	memcpy(notif->igtk, notif_v6->igtk, sizeof(notif_v6->igtk));
+	memcpy(notif->bigtk, notif_v6->bigtk, sizeof(notif_v6->bigtk));
 
-		/* Copy key material and metadata */
-		BUILD_BUG_ON(sizeof(gtk->key) != sizeof(gtk_v3->key));
-		BUILD_BUG_ON(sizeof(gtk->tkip_mic_key) != sizeof(gtk_v3->tkip_mic_key));
+	notif->replay_ctr = notif_v6->replay_ctr;
+	notif->pattern_number = notif_v6->pattern_number;
+	notif->qos_seq_ctr = notif_v6->qos_seq_ctr;
+	notif->wakeup_reasons = notif_v6->wakeup_reasons;
+	notif->num_of_gtk_rekeys = notif_v6->num_of_gtk_rekeys;
+	notif->transmitted_ndps = notif_v6->transmitted_ndps;
+	notif->received_beacons = notif_v6->received_beacons;
+	notif->tid_tear_down = notif_v6->tid_tear_down;
+	notif->station_id = notif_v6->station_id;
+	notif->num_mlo_link_keys = notif_v6->num_mlo_link_keys;
+	notif->tid_offloaded_tx = notif_v6->tid_offloaded_tx;
 
-		memcpy(gtk->key, gtk_v3->key, sizeof(gtk_v3->key));
-
-		gtk->key_len = gtk_v3->key_len;
-		gtk->key_flags = gtk_v3->key_flags;
-
-		memcpy(gtk->tkip_mic_key, gtk_v3->tkip_mic_key,
-		       sizeof(gtk_v3->tkip_mic_key));
-		gtk->sc = gtk_v3->sc;
-
-		/* Set key_status based on whether key material is present.
-		 * in v5, a key is either invalid (should be skipped) or has
-		 * both meta data and the key itself.
-		 */
-		if (gtk_v3->key_len)
-			gtk->key_status = IWL_WOWLAN_STATUS_NEW_KEY;
-	}
-
-	/* Convert IGTK from v1 to the new format, only one IGTK is passed by FW */
-	BUILD_BUG_ON(offsetof(struct iwl_wowlan_igtk_status, key_status) !=
-		     sizeof(struct iwl_wowlan_igtk_status_v1));
-
-	memcpy(&notif->igtk[0], &notif_v5->igtk[0],
-	       offsetof(struct iwl_wowlan_igtk_status, key_status));
-
-	/* Set key_status based on whether key material is present.
-	 * in v5, a key is either invalid (should be skipped) or has
-	 * both meta data and the key itself.
-	 */
-	if (notif_v5->igtk[0].key_len)
-		notif->igtk[0].key_status = IWL_WOWLAN_STATUS_NEW_KEY;
-
-	/* Convert BIGTK from v1 to the new format */
-	BUILD_BUG_ON(ARRAY_SIZE(notif->bigtk) != ARRAY_SIZE(notif_v5->bigtk));
-
-	for (int i = 0; i < ARRAY_SIZE(notif_v5->bigtk); i++) {
-		/* Copy everything until key_status */
-		memcpy(&notif->bigtk[i], &notif_v5->bigtk[i],
-		       offsetof(struct iwl_wowlan_igtk_status, key_status));
-
-		/* Set key_status based on whether key material is present.
-		 * in v5, a key is either invalid (should be skipped) or has
-		 * both meta data and the key itself.
-		 */
-		if (notif_v5->bigtk[i].key_len)
-			notif->bigtk[i].key_status = IWL_WOWLAN_STATUS_NEW_KEY;
-	}
-
-	notif->replay_ctr = notif_v5->replay_ctr;
-	notif->pattern_number = notif_v5->pattern_number;
-	notif->qos_seq_ctr = notif_v5->qos_seq_ctr;
-	notif->wakeup_reasons = notif_v5->wakeup_reasons;
-	notif->num_of_gtk_rekeys = notif_v5->num_of_gtk_rekeys;
-	notif->transmitted_ndps = notif_v5->transmitted_ndps;
-	notif->received_beacons = notif_v5->received_beacons;
-	notif->tid_tear_down = notif_v5->tid_tear_down;
-	notif->station_id = notif_v5->station_id;
-	notif->num_mlo_link_keys = notif_v5->num_mlo_link_keys;
-	notif->tid_offloaded_tx = notif_v5->tid_offloaded_tx;
-
-	/* Copy MLO GTK keys */
-	if (notif_v5->num_mlo_link_keys) {
-		memcpy(notif->mlo_gtks, notif_v5->mlo_gtks,
-		       notif_v5->num_mlo_link_keys * sizeof(struct iwl_wowlan_mlo_gtk));
-	}
+	if (notif_v6->num_mlo_link_keys)
+		memcpy(notif->mlo_gtks, notif_v6->mlo_gtks,
+		       notif_v6->num_mlo_link_keys *
+		       sizeof(struct iwl_wowlan_mlo_gtk));
 }
 
-static bool iwl_mld_validate_wowlan_notif_size(struct iwl_mld *mld,
-					       u32 len,
-					       u32 expected_len,
-					       u8 num_mlo_keys,
+static bool iwl_mld_validate_wowlan_notif_size(struct iwl_mld *mld, u32 len,
+					       const void *notif_data,
 					       int version)
 {
 	u32 len_with_mlo_keys;
+	u32 expected_len;
+	u8 num_mlo_keys;
 
-	if (IWL_FW_CHECK(mld, len < expected_len,
-			 "Invalid wowlan_info_notif v%d (expected=%u got=%u)\n",
-			 version, expected_len, len))
+	/* Extract num_mlo_keys from the void pointer based on version */
+	if (version == 6) {
+		const struct iwl_wowlan_info_notif_v6 *notif_v6 = notif_data;
+
+		expected_len = sizeof(*notif_v6);
+
+		if (IWL_FW_CHECK(mld, len < expected_len,
+				 "Invalid wowlan_info_notif v6 (expected=%u got=%u)\n",
+				 expected_len, len))
+			return false;
+
+		num_mlo_keys = notif_v6->num_mlo_link_keys;
+	} else if (version == 7) {
+		const struct iwl_wowlan_info_notif *notif = notif_data;
+
+		expected_len = sizeof(*notif);
+
+		if (IWL_FW_CHECK(mld, len < expected_len,
+				 "Invalid wowlan_info_notif v7 (expected=%u got=%u)\n",
+				 expected_len, len))
+			return false;
+
+		num_mlo_keys = notif->num_mlo_link_keys;
+	} else {
+		IWL_WARN(mld, "Unsupported wowlan_info_notif version %d\n",
+			 version);
 		return false;
+	}
 
 	len_with_mlo_keys = expected_len +
 		(num_mlo_keys * sizeof(struct iwl_wowlan_mlo_gtk));
@@ -584,6 +523,90 @@ static bool iwl_mld_validate_wowlan_notif_size(struct iwl_mld *mld,
 		return false;
 
 	return true;
+}
+
+static void
+iwl_mld_validate_keys_iter(struct ieee80211_hw *hw,
+			   struct ieee80211_vif *vif,
+			   struct ieee80211_sta *sta,
+			   struct ieee80211_key_conf *key,
+			   void *_data)
+{
+	struct iwl_mld_validate_keys_iter_data *data = _data;
+	const struct iwl_wowlan_igtk_status *keys;
+	u8 min_key_idx;
+	int num_keys;
+
+	if (key->hw_key_idx == STA_KEY_IDX_INVALID ||
+	    key->flags & IEEE80211_KEY_FLAG_PAIRWISE)
+		return;
+
+	if (key->keyidx == 4 || key->keyidx == 5) {
+		/* only one igtk should be passed by FW */
+		keys = &data->notif->igtk[0];
+		num_keys = 1;
+		min_key_idx = WOWLAN_IGTK_MIN_INDEX;
+	} else if (key->keyidx == 6 || key->keyidx == 7) {
+		keys = data->notif->bigtk;
+		num_keys = WOWLAN_BIGTK_KEYS_NUM;
+		min_key_idx = WOWLAN_BIGTK_MIN_INDEX;
+	} else if (iwl_mld_is_cigtk(key)) {
+		keys = data->notif->cigtk;
+		num_keys = WOWLAN_CIGTK_KEYS_NUM;
+		min_key_idx = 0;
+	} else if (key->keyidx >= 0 && key->keyidx <= 3) {
+		/* The sequences are sent in RSC_NOTIF, so we don't care */
+		return;
+	} else {
+		WARN_ON(1);
+		return;
+	}
+
+	for (int i = 0; i < num_keys; i++) {
+		u32 idx =
+			u32_get_bits(keys[i].key_flags,
+				     IWL_WOWLAN_IGTK_BIGTK_IDX_MASK) + min_key_idx;
+
+		if (keys[i].key_status == IWL_WOWLAN_NOTIF_NO_KEY)
+			continue;
+
+		if (idx == key->keyidx)
+			return;
+
+		/* There is only one slot for IGTK, so if the ID changed -
+		 * it must be because of a rekey.
+		 */
+		if ((key->keyidx == 4 || key->keyidx == 5) && (idx == 4 || idx == 5) &&
+		    keys[i].key_status == IWL_WOWLAN_STATUS_NEW_KEY)
+			return;
+	}
+
+	IWL_FW_CHECK_FAILED(data->mld,
+			    "No status for key idx %d in wowlan_info_notif\n",
+			    key->keyidx);
+	data->missing_key_status = true;
+}
+
+static bool
+iwl_mld_validate_keys_status(struct iwl_mld *mld,
+			     const struct iwl_wowlan_info_notif *notif)
+{
+	struct iwl_mld_validate_keys_iter_data data = {
+		.mld = mld,
+		.notif = notif,
+	};
+	struct ieee80211_vif *bss_vif;
+
+	guard(rcu)();
+
+	bss_vif = iwl_mld_get_bss_vif(mld);
+	if (WARN_ON(!bss_vif))
+		return false;
+
+	ieee80211_iter_keys_atomic(mld->hw, bss_vif,
+				   iwl_mld_validate_keys_iter, &data);
+
+	return !data.missing_key_status;
 }
 
 static bool
@@ -599,35 +622,28 @@ iwl_mld_handle_wowlan_info_notif(struct iwl_mld *mld,
 						      WOWLAN_INFO_NOTIFICATION,
 						      IWL_FW_CMD_VER_UNKNOWN);
 
-	if (wowlan_info_ver == 5) {
-		/* v5 format - validate before conversion */
-		const struct iwl_wowlan_info_notif_v5 *notif_v5 = (void *)pkt->data;
+	if (wowlan_info_ver == 6) {
+		const struct iwl_wowlan_info_notif_v6 *_notif =
+			(void *)pkt->data;
 
-		if (!iwl_mld_validate_wowlan_notif_size(mld, len,
-							sizeof(*notif_v5),
-							notif_v5->num_mlo_link_keys,
-							5))
+		if (!iwl_mld_validate_wowlan_notif_size(mld, len, _notif, 6))
 			return true;
 
-		converted_notif = kzalloc(struct_size(converted_notif,
-						      mlo_gtks,
-						      notif_v5->num_mlo_link_keys),
-					  GFP_ATOMIC);
+		converted_notif = kzalloc_flex(*converted_notif, mlo_gtks,
+					       _notif->num_mlo_link_keys,
+					       GFP_ATOMIC);
 		if (!converted_notif) {
 			IWL_ERR(mld,
 				"Failed to allocate memory for converted wowlan_info_notif\n");
 			return true;
 		}
 
-		iwl_mld_convert_wowlan_notif_v5(notif_v5,
-						converted_notif);
+		iwl_mld_convert_wowlan_notif_v6(_notif, converted_notif);
 		notif = converted_notif;
-	} else if (wowlan_info_ver == 6) {
+	} else if (wowlan_info_ver == 7) {
 		notif = (void *)pkt->data;
-		if (!iwl_mld_validate_wowlan_notif_size(mld, len,
-							sizeof(*notif),
-							notif->num_mlo_link_keys,
-							6))
+
+		if (!iwl_mld_validate_wowlan_notif_size(mld, len, notif, 7))
 			return true;
 	} else {
 		/* smaller versions are not supported */
@@ -642,12 +658,26 @@ iwl_mld_handle_wowlan_info_notif(struct iwl_mld *mld,
 			 notif->tid_offloaded_tx))
 		return true;
 
-	iwl_mld_convert_gtk_resume_data(mld, wowlan_status, notif->gtk,
-					&notif->gtk[0].sc);
-	iwl_mld_convert_ptk_resume_seq(mld, wowlan_status, &notif->gtk[0].sc);
+	if (!iwl_mld_validate_keys_status(mld, notif))
+		return true;
+
+	iwl_mld_convert_gtk_resume_data(mld, wowlan_status, notif->gtk);
 	/* only one igtk is passed by FW */
-	iwl_mld_convert_igtk_resume_data(wowlan_status, &notif->igtk[0]);
-	iwl_mld_convert_bigtk_resume_data(wowlan_status, notif->bigtk);
+	iwl_mld_convert_mcast_keys_resume_data(&wowlan_status->igtk,
+					       notif->igtk, 1,
+					       WOWLAN_IGTK_MIN_INDEX);
+
+	BUILD_BUG_ON(ARRAY_SIZE(wowlan_status->bigtk) < WOWLAN_BIGTK_KEYS_NUM);
+	iwl_mld_convert_mcast_keys_resume_data(wowlan_status->bigtk,
+					       notif->bigtk,
+					       WOWLAN_BIGTK_KEYS_NUM,
+					       WOWLAN_BIGTK_MIN_INDEX);
+
+	/* CIGTK key indices start at 0 */
+	BUILD_BUG_ON(ARRAY_SIZE(wowlan_status->cigtk) < WOWLAN_CIGTK_KEYS_NUM);
+	iwl_mld_convert_mcast_keys_resume_data(wowlan_status->cigtk,
+					       notif->cigtk,
+					       WOWLAN_CIGTK_KEYS_NUM, 0);
 
 	wowlan_status->replay_ctr = le64_to_cpu(notif->replay_ctr);
 	wowlan_status->pattern_number = le16_to_cpu(notif->pattern_number);
@@ -670,7 +700,7 @@ iwl_mld_handle_wake_pkt_notif(struct iwl_mld *mld,
 {
 	const struct iwl_wowlan_wake_pkt_notif *notif = (void *)pkt->data;
 	u32 actual_size, len = iwl_rx_packet_payload_len(pkt);
-	u32 expected_size = le32_to_cpu(notif->wake_packet_length);
+	u32 expected_size;
 
 	if (IWL_FW_CHECK(mld, len < sizeof(*notif),
 			 "Invalid WoWLAN wake packet notification (expected size=%zu got=%u)\n",
@@ -683,6 +713,7 @@ iwl_mld_handle_wake_pkt_notif(struct iwl_mld *mld,
 			 wowlan_status->wakeup_reasons))
 		return true;
 
+	expected_size = le32_to_cpu(notif->wake_packet_length);
 	actual_size = len - offsetof(struct iwl_wowlan_wake_pkt_notif,
 				     wake_packet);
 
@@ -707,11 +738,17 @@ iwl_mld_set_wake_packet(struct iwl_mld *mld,
 			struct cfg80211_wowlan_wakeup *wakeup,
 			struct sk_buff **_pkt)
 {
-	int pkt_bufsize = wowlan_status->wake_packet_bufsize;
-	int expected_pktlen = wowlan_status->wake_packet_length;
+	u32 pkt_bufsize = wowlan_status->wake_packet_bufsize;
+	u32 expected_pktlen = wowlan_status->wake_packet_length;
 	const u8 *pktdata = wowlan_status->wake_packet;
 	const struct ieee80211_hdr *hdr = (const void *)pktdata;
-	int truncated = expected_pktlen - pkt_bufsize;
+	u32 truncated;
+
+	if (IWL_FW_CHECK(mld, pkt_bufsize < sizeof(*hdr),
+			 "pkt_bufsize is too short: %u\n", pkt_bufsize))
+		return;
+
+	truncated = expected_pktlen - pkt_bufsize;
 
 	if (ieee80211_is_data(hdr->frame_control)) {
 		int hdrlen = ieee80211_hdrlen(hdr->frame_control);
@@ -722,9 +759,18 @@ iwl_mld_set_wake_packet(struct iwl_mld *mld,
 		if (!pkt)
 			return;
 
-		skb_put_data(pkt, pktdata, hdrlen);
-		pktdata += hdrlen;
-		pkt_bufsize -= hdrlen;
+		if (ieee80211_has_protected(hdr->frame_control)) {
+			struct iwl_mld_wake_pkt_iter_data iter_data = {
+				.multicast =
+					is_multicast_ether_addr(hdr->addr1),
+			};
+
+			ieee80211_iter_keys(mld->hw, vif,
+					    iwl_mld_wake_pkt_key_iter,
+					    &iter_data);
+			ivlen = iter_data.ivlen;
+			icvlen += iter_data.icvlen;
+		}
 
 		/* if truncated, FCS/ICV is (partially) gone */
 		if (truncated >= icvlen) {
@@ -735,6 +781,13 @@ iwl_mld_set_wake_packet(struct iwl_mld *mld,
 			truncated = 0;
 		}
 
+		if (IWL_FW_CHECK(mld, pkt_bufsize <= hdrlen + ivlen + icvlen,
+				 "pkt_bufsize is too small %u\n", pkt_bufsize))
+			return;
+
+		skb_put_data(pkt, pktdata, hdrlen);
+		pktdata += hdrlen;
+		pkt_bufsize -= hdrlen;
 		pkt_bufsize -= ivlen + icvlen;
 		pktdata += ivlen;
 
@@ -756,6 +809,11 @@ iwl_mld_set_wake_packet(struct iwl_mld *mld,
 			fcslen -= truncated;
 			truncated = 0;
 		}
+
+		if (IWL_FW_CHECK(mld, pkt_bufsize <= fcslen,
+				 "pkt_bufsize is too small %u\n", pkt_bufsize))
+			return;
+
 		pkt_bufsize -= fcslen;
 		wakeup->packet = wowlan_status->wake_packet;
 		wakeup->packet_present_len = pkt_bufsize;
@@ -839,6 +897,12 @@ static void
 iwl_mld_update_mcast_rx_seq(struct ieee80211_key_conf *key,
 			    struct iwl_mld_mcast_key_data *key_data)
 {
+	if (iwl_mld_is_cigtk(key)) {
+		ieee80211_set_key_rx_seq(key, 0,
+					 &key_data->igtk_bigtk.cmac_gmac_seq);
+		return;
+	}
+
 	switch (key->cipher) {
 	case WLAN_CIPHER_SUITE_CCMP:
 	case WLAN_CIPHER_SUITE_GCMP:
@@ -864,36 +928,6 @@ iwl_mld_update_mcast_rx_seq(struct ieee80211_key_conf *key,
 }
 
 static void
-iwl_mld_update_ptk_rx_seq(struct iwl_mld *mld,
-			  struct iwl_mld_wowlan_status *wowlan_status,
-			  struct ieee80211_sta *sta,
-			  struct ieee80211_key_conf *key,
-			  bool is_tkip)
-{
-	struct iwl_mld_sta *mld_sta =
-		iwl_mld_sta_from_mac80211(sta);
-	struct iwl_mld_ptk_pn *mld_ptk_pn =
-		wiphy_dereference(mld->wiphy,
-				  mld_sta->ptk_pn[key->keyidx]);
-
-	iwl_mld_set_key_rx_seq_tids(key, is_tkip ?
-				    wowlan_status->ptk.tkip_seq :
-				    wowlan_status->ptk.aes_seq);
-	if (is_tkip)
-		return;
-
-	if (WARN_ON(!mld_ptk_pn))
-		return;
-
-	for (int tid = 0; tid < IWL_MAX_TID_COUNT; tid++) {
-		for (int i = 1; i < mld->trans->info.num_rxqs; i++)
-			memcpy(mld_ptk_pn->q[i].pn[tid],
-			       wowlan_status->ptk.aes_seq[tid].ccmp.pn,
-			       IEEE80211_CCMP_PN_LEN);
-	}
-}
-
-static void
 iwl_mld_resume_keys_iter(struct ieee80211_hw *hw,
 			 struct ieee80211_vif *vif,
 			 struct ieee80211_sta *sta,
@@ -904,19 +938,17 @@ iwl_mld_resume_keys_iter(struct ieee80211_hw *hw,
 	struct iwl_mld_wowlan_status *wowlan_status = data->wowlan_status;
 	u8 status_idx;
 
-	if (key->keyidx >= 0 && key->keyidx <= 3) {
-		/* PTK */
-		if (sta) {
-			iwl_mld_update_ptk_rx_seq(data->mld, wowlan_status,
-						  sta, key,
-						  key->cipher ==
-						  WLAN_CIPHER_SUITE_TKIP);
-		/* GTK */
-		} else {
-			status_idx = key->keyidx == wowlan_status->gtk[1].id;
-			iwl_mld_update_mcast_rx_seq(key,
-						    &wowlan_status->gtk[status_idx]);
+	if (iwl_mld_is_cigtk(key)) {
+		for (int i = 0; i < ARRAY_SIZE(wowlan_status->cigtk); i++) {
+			struct iwl_mld_mcast_key_data *cigtk =
+				&wowlan_status->cigtk[i];
+
+			if (cigtk->id == key->keyidx) {
+				iwl_mld_update_mcast_rx_seq(key, cigtk);
+				break;
+			}
 		}
+		return;
 	}
 
 	/* IGTK */
@@ -934,10 +966,110 @@ iwl_mld_resume_keys_iter(struct ieee80211_hw *hw,
 }
 
 static void
+iwl_mld_rsc_update_key_iter(struct ieee80211_hw *hw,
+			    struct ieee80211_vif *vif,
+			    struct ieee80211_sta *sta,
+			    struct ieee80211_key_conf *key,
+			    void *_data)
+{
+	struct iwl_mld_rsc_resume_iter_data *data = _data;
+	struct ieee80211_key_seq seq;
+
+	if (key->keyidx > 3 || iwl_mld_is_cigtk(key))
+		return;
+
+	if (key->flags & IEEE80211_KEY_FLAG_PAIRWISE) {
+		/* PTK */
+		BUILD_BUG_ON(ARRAY_SIZE(data->notif->ucast_rsc) !=
+			     IWL_MAX_TID_COUNT);
+
+		if (key->cipher == WLAN_CIPHER_SUITE_TKIP) {
+			/* TKIP: just update key sequences */
+			for (int tid = 0; tid < IWL_MAX_TID_COUNT; tid++) {
+				iwl_mld_le64_to_tkip_seq(data->notif->ucast_rsc[tid],
+							 &seq);
+				ieee80211_set_key_rx_seq(key, tid, &seq);
+			}
+		} else {
+			struct iwl_mld_sta *mld_sta = iwl_mld_sta_from_mac80211(sta);
+			struct iwl_mld_ptk_pn *mld_ptk_pn =
+				rcu_dereference_wiphy(data->mld->wiphy,
+						      mld_sta->ptk_pn[key->keyidx]);
+
+			if (WARN_ON(!mld_ptk_pn))
+				return;
+
+			if (WARN_ON(data->queue >=
+				    data->mld->trans->info.num_rxqs))
+				return;
+
+			for (int tid = 0; tid < IWL_MAX_TID_COUNT; tid++) {
+				iwl_mld_le64_to_aes_seq(data->notif->ucast_rsc[tid],
+							&seq);
+				ieee80211_set_key_rx_seq(key, tid, &seq);
+				memcpy(mld_ptk_pn->q[data->queue].pn[tid],
+				       seq.ccmp.pn,
+				       IEEE80211_CCMP_PN_LEN);
+			}
+		}
+
+		IWL_DEBUG_WOWLAN(data->mld,
+				 "Updated PTK RSC for key %d on queue %d\n",
+				 key->keyidx, data->queue);
+	} else {
+		/* GTK */
+		int rsc_idx = data->notif->mcast_key_id_map[key->keyidx];
+
+		if (rsc_idx == IWL_MCAST_KEY_MAP_INVALID)
+			return;
+
+		if (IWL_FW_CHECK(data->mld,
+				 rsc_idx >= ARRAY_SIZE(data->notif->mcast_rsc),
+				 "Invalid mcast key mapping: %d for key %d\n",
+				 rsc_idx, key->keyidx))
+			return;
+
+		for (int tid = 0; tid < IWL_MAX_TID_COUNT; tid++) {
+			__le64 rsc =
+				data->notif->mcast_rsc[rsc_idx][tid];
+
+			if (key->cipher == WLAN_CIPHER_SUITE_TKIP)
+				iwl_mld_le64_to_tkip_seq(rsc, &seq);
+			else
+				iwl_mld_le64_to_aes_seq(rsc, &seq);
+			ieee80211_set_key_rx_seq(key, tid, &seq);
+		}
+
+		IWL_DEBUG_WOWLAN(data->mld,
+				 "Updated GTK %d RSC (rsc_idx %d) on queue %d\n",
+				 key->keyidx, rsc_idx, data->queue);
+	}
+}
+
+void
+iwl_mld_process_rsc_notification(struct iwl_mld *mld,
+				 struct ieee80211_vif *vif,
+				 const struct iwl_wowlan_all_rsc_tsc_v5 *notif,
+				 int queue)
+{
+	struct iwl_mld_rsc_resume_iter_data iter_data = {
+		.mld = mld,
+		.notif = notif,
+		.queue = queue,
+	};
+
+	/* Iterate through all active keys and update RSC */
+	ieee80211_iter_keys_atomic(mld->hw, vif,
+				   iwl_mld_rsc_update_key_iter,
+				   &iter_data);
+}
+
+static void
 iwl_mld_add_mcast_rekey(struct ieee80211_vif *vif,
 			struct iwl_mld *mld,
 			struct iwl_mld_mcast_key_data *key_data,
-			struct ieee80211_bss_conf *link_conf)
+			struct ieee80211_bss_conf *link_conf,
+			bool cigtk)
 {
 	struct ieee80211_key_conf *key_config;
 	int link_id = vif->active_links ? __ffs(vif->active_links) : -1;
@@ -946,25 +1078,32 @@ iwl_mld_add_mcast_rekey(struct ieee80211_vif *vif,
 		return;
 
 	key_config = ieee80211_gtk_rekey_add(vif, key_data->id, key_data->key,
-					     sizeof(key_data->key), link_id);
+					     sizeof(key_data->key), link_id,
+					     cigtk);
 	if (IS_ERR(key_config))
 		return;
 
 	iwl_mld_update_mcast_rx_seq(key_config, key_data);
 
-	/* The FW holds only one igtk so we keep track of the valid one */
+	/* The FW holds only one IGTK so we keep track of the valid one */
 	if (key_config->keyidx == 4 || key_config->keyidx == 5) {
-		struct iwl_mld_link *mld_link =
-			iwl_mld_link_from_mac80211(link_conf);
+		struct iwl_mld_link_sta *mld_ap_link_sta;
+
+		mld_ap_link_sta = iwl_mld_get_ap_link_sta(vif,
+							  link_conf->link_id);
+		if (WARN_ON(!mld_ap_link_sta))
+			return;
 
 		/* If we had more than one rekey, mac80211 will tell us to
 		 * remove the old and add the new so we will update the IGTK in
 		 * drv_set_key
 		 */
-		if (mld_link->igtk && mld_link->igtk != key_config) {
+		if (mld_ap_link_sta->rx_igtk &&
+		    mld_ap_link_sta->rx_igtk != key_config) {
 			/* mark the old IGTK as not in FW */
-			mld_link->igtk->hw_key_idx = STA_KEY_IDX_INVALID;
-			mld_link->igtk = key_config;
+			mld_ap_link_sta->rx_igtk->hw_key_idx =
+				STA_KEY_IDX_INVALID;
+			mld_ap_link_sta->rx_igtk = key_config;
 		}
 	}
 
@@ -983,21 +1122,24 @@ iwl_mld_add_all_rekeys(struct iwl_mld *mld,
 
 	for (i = 0; i < ARRAY_SIZE(wowlan_status->gtk); i++)
 		iwl_mld_add_mcast_rekey(vif, mld, &wowlan_status->gtk[i],
-					link_conf);
+					link_conf, false);
 
-	iwl_mld_add_mcast_rekey(vif, mld, &wowlan_status->igtk, link_conf);
+	iwl_mld_add_mcast_rekey(vif, mld, &wowlan_status->igtk, link_conf,
+				false);
 
 	for (i = 0; i < ARRAY_SIZE(wowlan_status->bigtk); i++)
 		iwl_mld_add_mcast_rekey(vif, mld, &wowlan_status->bigtk[i],
-					link_conf);
+					link_conf, false);
+
+	for (i = 0; i < ARRAY_SIZE(wowlan_status->cigtk); i++)
+		iwl_mld_add_mcast_rekey(vif, mld, &wowlan_status->cigtk[i],
+					link_conf, true);
 }
 
 static void iwl_mld_mlo_rekey(struct iwl_mld *mld,
 			      struct iwl_mld_wowlan_status *wowlan_status,
 			      struct ieee80211_vif *vif)
 {
-	struct iwl_mld_old_mlo_keys *old_keys __free(kfree) = NULL;
-
 	IWL_DEBUG_WOWLAN(mld, "Num of MLO Keys: %d\n", wowlan_status->num_mlo_keys);
 
 	if (!wowlan_status->num_mlo_keys)
@@ -1024,7 +1166,9 @@ static void iwl_mld_mlo_rekey(struct iwl_mld *mld,
 				 mlo_key->idx, link_id);
 
 		key = ieee80211_gtk_rekey_add(vif, mlo_key->idx, mlo_key->key,
-					      sizeof(mlo_key->key), link_id);
+					      sizeof(mlo_key->key), link_id,
+					      mlo_key->type ==
+					      WOWLAN_MLO_GTK_KEY_TYPE_CIGTK);
 
 		if (IS_ERR(key))
 			continue;
@@ -1175,8 +1319,7 @@ iwl_mld_set_netdetect_info(struct iwl_mld *mld,
 		for (int k = 0; k < SCAN_OFFLOAD_MATCHING_CHANNELS_LEN; k++)
 			n_channels +=
 				hweight8(matches[i].matching_channels[k]);
-		match = kzalloc(struct_size(match, channels, n_channels),
-				GFP_KERNEL);
+		match = kzalloc_flex(*match, channels, n_channels);
 		if (!match)
 			return;
 
@@ -1253,8 +1396,7 @@ iwl_mld_process_netdetect_res(struct iwl_mld *mld,
 		goto out;
 	}
 	n_matches = hweight_long(matched_profiles);
-	netdetect_info = kzalloc(struct_size(netdetect_info, matches,
-					     n_matches), GFP_KERNEL);
+	netdetect_info = kzalloc_flex(*netdetect_info, matches, n_matches);
 	if (netdetect_info)
 		iwl_mld_set_netdetect_info(mld, netdetect_cfg, netdetect_info,
 					   resume_data->netdetect_res,
@@ -1326,8 +1468,16 @@ static bool iwl_mld_handle_d3_notif(struct iwl_notif_wait_data *notif_wait,
 	}
 	case WIDE_ID(PROT_OFFLOAD_GROUP, D3_END_NOTIFICATION): {
 		struct iwl_d3_end_notif *notif = (void *)pkt->data;
+		u32 len = iwl_rx_packet_payload_len(pkt);
 
-		resume_data->d3_end_flags = le32_to_cpu(notif->flags);
+		if (IWL_FW_CHECK(mld, len < sizeof(*notif),
+				 "Invalid D3_END notification (expected=%zu got=%u)\n",
+				 sizeof(*notif), len)) {
+			resume_data->notif_handling_err = true;
+		} else {
+			resume_data->d3_end_flags = le32_to_cpu(notif->flags);
+		}
+
 		resume_data->notifs_received |= IWL_D3_NOTIF_D3_END_NOTIF;
 		break;
 	}
@@ -1406,6 +1556,8 @@ int iwl_mld_no_wowlan_suspend(struct iwl_mld *mld)
 
 	iwl_mld_low_latency_stop(mld);
 
+	iwl_mld_tx_gp2_stop(mld);
+
 	ret = iwl_mld_update_device_power(mld, true);
 	if (ret) {
 		IWL_ERR(mld,
@@ -1458,6 +1610,8 @@ int iwl_mld_no_wowlan_resume(struct iwl_mld *mld)
 		return -ENODEV;
 
 	iwl_mld_low_latency_restart(mld);
+
+	iwl_mld_tx_gp2_start(mld);
 
 	return iwl_mld_update_device_power(mld, false);
 }
@@ -1558,7 +1712,7 @@ iwl_mld_suspend_key_data_iter(struct ieee80211_hw *hw,
 	case WLAN_CIPHER_SUITE_TKIP:
 		if (!cipher)
 			cipher = cpu_to_le32(STA_KEY_FLG_TKIP);
-		if (sta) {
+		if (key->flags & IEEE80211_KEY_FLAG_PAIRWISE) {
 			key_rsc = data->rsc->ucast_rsc;
 			if (key->cipher == WLAN_CIPHER_SUITE_TKIP)
 				iwl_mld_suspend_convert_tkip_ipn(key, key_rsc);
@@ -1567,6 +1721,10 @@ iwl_mld_suspend_key_data_iter(struct ieee80211_hw *hw,
 							     key_rsc);
 
 			data->have_rsc = true;
+			return;
+		}
+		if (iwl_mld_is_cigtk(key)) {
+			data->cigtk_cipher = cipher;
 			return;
 		}
 		/* We're iterating from old to new, there're 4 possible
@@ -1625,9 +1783,12 @@ iwl_mld_send_kek_kck_cmd(struct iwl_mld *mld,
 			 struct iwl_mld_suspend_key_iter_data data,
 			 int ap_sta_id)
 {
-	struct iwl_wowlan_kek_kck_material_cmd_v4 kek_kck_cmd = {};
+	u8 cmd_ver = iwl_fw_lookup_cmd_ver(mld->fw, WOWLAN_KEK_KCK_MATERIAL, 4);
+	struct iwl_wowlan_kek_kck_material_cmd kek_kck_cmd = {};
 	struct iwl_mld_rekey_data *rekey_data =
 		&mld_vif->wowlan_data.rekey_data;
+	u32 cmd_size = cmd_ver == 5 ? sizeof(kek_kck_cmd) :
+		sizeof(struct iwl_wowlan_kek_kck_material_cmd_v4);
 
 	memcpy(kek_kck_cmd.kck, rekey_data->kck,
 	       rekey_data->kck_len);
@@ -1641,12 +1802,13 @@ iwl_mld_send_kek_kck_cmd(struct iwl_mld *mld,
 	kek_kck_cmd.gtk_cipher = data.gtk_cipher;
 	kek_kck_cmd.igtk_cipher = data.igtk_cipher;
 	kek_kck_cmd.bigtk_cipher = data.bigtk_cipher;
+	kek_kck_cmd.cigtk_cipher = data.cigtk_cipher;
 
 	IWL_DEBUG_WOWLAN(mld, "setting akm %d\n",
 			 rekey_data->akm);
 
 	return iwl_mld_send_cmd_pdu(mld, WOWLAN_KEK_KCK_MATERIAL,
-				    &kek_kck_cmd);
+				    &kek_kck_cmd, cmd_size);
 }
 
 static int
@@ -1658,7 +1820,7 @@ iwl_mld_suspend_send_security_cmds(struct iwl_mld *mld,
 	struct iwl_mld_suspend_key_iter_data data = {};
 	int ret;
 
-	data.rsc = kzalloc(sizeof(*data.rsc), GFP_KERNEL);
+	data.rsc = kzalloc_obj(*data.rsc);
 	if (!data.rsc)
 		return -ENOMEM;
 
@@ -1794,6 +1956,10 @@ iwl_mld_send_proto_offload(struct iwl_mld *mld,
 	u32 enabled = 0;
 
 	cmd = kzalloc(hcmd.len[0], GFP_KERNEL);
+	if (!cmd) {
+		IWL_DEBUG_WOWLAN(mld, "Failed to allocate proto offload cmd\n");
+		return -ENOMEM;
+	}
 
 #if IS_ENABLED(CONFIG_IPV6)
 	struct iwl_mld_vif *mld_vif = iwl_mld_vif_from_mac80211(vif);
@@ -1931,16 +2097,19 @@ int iwl_mld_wowlan_suspend(struct iwl_mld *mld, struct cfg80211_wowlan *wowlan)
 	if (WARN_ON(!wowlan))
 		return 1;
 
-	IWL_DEBUG_WOWLAN(mld, "Starting the wowlan suspend flow\n");
-
 	bss_vif = iwl_mld_get_bss_vif(mld);
-	if (WARN_ON(!bss_vif))
+	if (!bss_vif)
 		return 1;
+
+	IWL_DEBUG_WOWLAN(mld, "Starting the wowlan suspend flow\n");
 
 	if (!bss_vif->cfg.assoc) {
 		int ret;
-		/* If we're not associated, this must be netdetect */
-		if (WARN_ON(!wowlan->nd_config))
+		/*
+		 * If not associated we can only do netdetect, if
+		 * that's not enabled then just suspend normally.
+		 */
+		if (!wowlan->nd_config)
 			return 1;
 
 		ret = iwl_mld_netdetect_config(mld, bss_vif, wowlan);
@@ -2000,8 +2169,7 @@ int iwl_mld_wowlan_resume(struct iwl_mld *mld)
 
 	iwl_fw_dbg_read_d3_debug_data(&mld->fwrt);
 
-	resume_data.wowlan_status = kzalloc(sizeof(*resume_data.wowlan_status),
-					    GFP_KERNEL);
+	resume_data.wowlan_status = kzalloc_obj(*resume_data.wowlan_status);
 	if (!resume_data.wowlan_status)
 		return -ENOMEM;
 
@@ -2011,6 +2179,9 @@ int iwl_mld_wowlan_resume(struct iwl_mld *mld)
 	ret = iwl_mld_wait_d3_notif(mld, &resume_data, true);
 	if (ret) {
 		IWL_ERR(mld, "Couldn't get the d3 notifs %d\n", ret);
+
+		if (bss_vif->cfg.assoc)
+			ieee80211_resume_disconnect(bss_vif);
 		goto err;
 	}
 

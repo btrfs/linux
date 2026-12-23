@@ -122,10 +122,9 @@ static struct cougar_shared *cougar_get_shared_data(struct hid_device *hdev)
 
 	/* Try to find an already-probed interface from the same device */
 	list_for_each_entry(shared, &cougar_udev_list, list) {
-		if (hid_compare_device_paths(hdev, shared->dev, '/')) {
-			kref_get(&shared->kref);
+		if (hid_compare_device_paths(hdev, shared->dev, '/') &&
+		    kref_get_unless_zero(&shared->kref))
 			return shared;
-		}
 	}
 	return NULL;
 }
@@ -166,7 +165,7 @@ static int cougar_bind_shared_data(struct hid_device *hdev,
 
 	shared = cougar_get_shared_data(hdev);
 	if (!shared) {
-		shared = kzalloc(sizeof(*shared), GFP_KERNEL);
+		shared = kzalloc_obj(*shared);
 		if (!shared) {
 			error = -ENOMEM;
 			goto out;
@@ -198,7 +197,7 @@ static int cougar_probe(struct hid_device *hdev,
 	unsigned int connect_mask;
 	int error;
 
-	cougar = devm_kzalloc(&hdev->dev, sizeof(*cougar), GFP_KERNEL);
+	cougar = devm_kzalloc_obj(&hdev->dev, *cougar);
 	if (!cougar)
 		return -ENOMEM;
 	hid_set_drvdata(hdev, cougar);
@@ -268,6 +267,9 @@ static int cougar_raw_event(struct hid_device *hdev, struct hid_report *report,
 		return 0;
 
 	if (!shared->enabled || !shared->input)
+		return -EPERM;
+
+	if (size <= COUGAR_FIELD_ACTION)
 		return -EPERM;
 
 	code = data[COUGAR_FIELD_CODE];

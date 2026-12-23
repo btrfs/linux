@@ -382,7 +382,7 @@ static int nxp_spifi_probe(struct platform_device *pdev)
 	struct nxp_spifi *spifi;
 	int ret;
 
-	spifi = devm_kzalloc(&pdev->dev, sizeof(*spifi), GFP_KERNEL);
+	spifi = devm_kzalloc_obj(&pdev->dev, *spifi);
 	if (!spifi)
 		return -ENOMEM;
 
@@ -439,8 +439,8 @@ static void nxp_spifi_remove(struct platform_device *pdev)
 }
 
 static const struct of_device_id nxp_spifi_match[] = {
-	{.compatible = "nxp,lpc1773-spifi"},
-	{ /* sentinel */ }
+	{ .compatible = "nxp,lpc1773-spifi" },
+	{ }
 };
 MODULE_DEVICE_TABLE(of, nxp_spifi_match);
 

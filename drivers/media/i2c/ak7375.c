@@ -181,8 +181,7 @@ static int ak7375_probe(struct i2c_client *client)
 	int ret;
 	unsigned int i;
 
-	ak7375_dev = devm_kzalloc(&client->dev, sizeof(*ak7375_dev),
-				  GFP_KERNEL);
+	ak7375_dev = devm_kzalloc_obj(&client->dev, *ak7375_dev);
 	if (!ak7375_dev)
 		return -ENOMEM;
 
@@ -352,6 +351,6 @@ static struct i2c_driver ak7375_i2c_driver = {
 module_i2c_driver(ak7375_i2c_driver);
 
 MODULE_AUTHOR("Tianshu Qiu <tian.shu.qiu@intel.com>");
-MODULE_AUTHOR("Bingbu Cao <bingbu.cao@intel.com>");
+MODULE_AUTHOR("Bingbu Cao <bingbu.cao@amd.com>");
 MODULE_DESCRIPTION("AK7375 VCM driver");
 MODULE_LICENSE("GPL v2");

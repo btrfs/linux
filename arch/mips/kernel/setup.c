@@ -13,6 +13,7 @@
 #include <linux/init.h>
 #include <linux/cpu.h>
 #include <linux/delay.h>
+#include <linux/hex.h>
 #include <linux/ioport.h>
 #include <linux/export.h>
 #include <linux/memblock.h>
@@ -30,6 +31,7 @@
 #include <linux/of_fdt.h>
 #include <linux/dmi.h>
 #include <linux/crash_dump.h>
+#include <linux/string.h>
 
 #include <asm/addrspace.h>
 #include <asm/bootinfo.h>
@@ -44,6 +46,7 @@
 #include <asm/smp-ops.h>
 #include <asm/mips-cps.h>
 #include <asm/prom.h>
+#include <asm/r10k-llsc.h>
 #include <asm/fw/fw.h>
 
 #ifdef CONFIG_MIPS_ELF_APPENDED_DTB
@@ -119,8 +122,12 @@ void __init detect_memory_region(phys_addr_t start, phys_addr_t sz_min, phys_add
 
 static int __init rd_start_early(char *p)
 {
-	unsigned long start = memparse(p, &p);
+	unsigned long start;
 
+	if (!p)
+		return -EINVAL;
+
+	start = memparse(p, &p);
 #ifdef CONFIG_64BIT
 	/* Guess if the sign extension was forgotten by bootloader */
 	if (start < XKPHYS)
@@ -134,6 +141,9 @@ early_param("rd_start", rd_start_early);
 
 static int __init rd_size_early(char *p)
 {
+	if (!p)
+		return -EINVAL;
+
 	initrd_end += memparse(p, &p);
 	return 0;
 }
@@ -540,6 +550,9 @@ static int __init bootcmdline_scan_chosen(unsigned long node, const char *uname,
 
 	p = of_get_flat_dt_prop(node, "bootargs", &l);
 	if (p != NULL && l > 0) {
+		if (strnlen(p, l) >= l)
+			return 1;
+
 		bootcmdline_append(p, min(l, COMMAND_LINE_SIZE));
 		*dt_bootargs = true;
 	}
@@ -614,8 +627,7 @@ static void __init bootcmdline_init(void)
  * kernel but generic memory management system is still entirely uninitialized.
  *
  *  o bootmem_init()
- *  o sparse_init()
- *  o paging_init()
+ *  o pagetable_init()
  *  o dma_contiguous_reserve()
  *
  * At this stage the bootmem allocator is ready to use.
@@ -664,16 +676,6 @@ static void __init arch_mem_init(char **cmdline_p)
 
 	mips_parse_crashkernel();
 	device_tree_init();
-
-	/*
-	 * In order to reduce the possibility of kernel panic when failed to
-	 * get IO TLB memory under CONFIG_SWIOTLB, it is better to allocate
-	 * low memory as small as possible before plat_swiotlb_setup(), so
-	 * make sparse_init() using top-down allocation.
-	 */
-	memblock_set_bottom_up(false);
-	sparse_init();
-	memblock_set_bottom_up(true);
 
 	plat_swiotlb_setup();
 
@@ -789,7 +791,8 @@ void __init setup_arch(char **cmdline_p)
 	prefill_possible_map();
 
 	cpu_cache_init();
-	paging_init();
+	r10k_llsc_init();
+	pagetable_init();
 
 	memblock_dump_all();
 

@@ -10,6 +10,7 @@
 #include "fbnic.h"
 #include "fbnic_fw.h"
 #include "fbnic_tlv.h"
+#include "fbnic_txrx.h"
 
 #define FBNIC_SN_STR_LEN	24
 
@@ -178,7 +179,7 @@ fbnic_flash_start(struct fbnic_dev *fbd, struct pldmfw_component *component)
 		goto cmpl_free;
 
 	/* Wait for firmware to ack firmware upgrade start */
-	if (wait_for_completion_timeout(&cmpl->done, 10 * HZ))
+	if (fbnic_mbx_wait_for_cmpl(cmpl))
 		err = cmpl->result;
 	else
 		err = -ETIMEDOUT;
@@ -252,7 +253,7 @@ fbnic_flash_component(struct pldmfw *context,
 		goto err_no_msg;
 
 	while (offset < size) {
-		if (!wait_for_completion_timeout(&cmpl->done, 15 * HZ)) {
+		if (!fbnic_mbx_wait_for_cmpl(cmpl)) {
 			err = -ETIMEDOUT;
 			break;
 		}
@@ -384,13 +385,14 @@ static int fbnic_fw_reporter_dump(struct devlink_health_reporter *reporter,
 	if (!fw_cmpl)
 		return -ENOMEM;
 
-	err = fbnic_fw_xmit_coredump_info_msg(fbd, fw_cmpl, true);
+	/* Only create a new coredump when the user asks for one */
+	err = fbnic_fw_xmit_coredump_info_msg(fbd, fw_cmpl, !priv_ctx);
 	if (err) {
 		NL_SET_ERR_MSG_MOD(extack,
 				   "Failed to transmit core dump info msg");
 		goto cmpl_free;
 	}
-	if (!wait_for_completion_timeout(&fw_cmpl->done, 2 * HZ)) {
+	if (!fbnic_mbx_wait_for_cmpl(fw_cmpl)) {
 		NL_SET_ERR_MSG_MOD(extack,
 				   "Timed out waiting on core dump info");
 		err = -ETIMEDOUT;
@@ -411,6 +413,11 @@ static int fbnic_fw_reporter_dump(struct devlink_health_reporter *reporter,
 	if (!size) {
 		NL_SET_ERR_MSG_MOD(extack,
 				   "Firmware core dump returned size 0");
+		return -EIO;
+	}
+	if (size > FBNIC_FW_COREDUMP_MAX_SIZE) {
+		NL_SET_ERR_MSG_MOD(extack,
+				   "Firmware core dump size is too large");
 		return -EIO;
 	}
 
@@ -447,13 +454,21 @@ static int fbnic_fw_reporter_dump(struct devlink_health_reporter *reporter,
 				goto cmpl_cleanup;
 		}
 
-		if (wait_for_completion_timeout(&fw_cmpl->done, 2 * HZ)) {
+		if (fbnic_mbx_wait_for_cmpl(fw_cmpl)) {
 			reinit_completion(&fw_cmpl->done);
 		} else {
 			NL_SET_ERR_MSG_FMT_MOD(extack,
 					       "Timed out waiting on core dump (%d/%d)",
 					       index + 1, index_count);
 			err = -ETIMEDOUT;
+			goto cmpl_cleanup;
+		}
+
+		if (fw_cmpl->result) {
+			NL_SET_ERR_MSG_FMT_MOD(extack,
+					       "Failed to read core dump chunk (%d/%d)",
+					       index + 1, index_count);
+			err = fw_cmpl->result;
 			goto cmpl_cleanup;
 		}
 
@@ -647,6 +662,8 @@ struct fbnic_dev *fbnic_devlink_alloc(struct pci_dev *pdev)
 	fbd->dsn = pci_get_dsn(pdev);
 	fbd->mps = pcie_get_mps(pdev);
 	fbd->readrq = pcie_get_readrq(pdev);
+	fbd->relaxed_ord = pcie_relaxed_ordering_enabled(pdev);
+	fbd->rx_cqe_nsecs = FBNIC_RX_CQE_NSECS_DEFAULT;
 
 	fbd->mac_addr_boundary = FBNIC_RPC_TCAM_MACDA_DEFAULT_BOUNDARY;
 

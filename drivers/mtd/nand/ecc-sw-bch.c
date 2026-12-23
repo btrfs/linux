@@ -122,8 +122,7 @@ static int nand_ecc_sw_bch_init(struct nand_device *nand)
 		return -EINVAL;
 
 	engine_conf->eccmask = kzalloc(eccbytes, GFP_KERNEL);
-	engine_conf->errloc = kmalloc_array(t, sizeof(*engine_conf->errloc),
-					    GFP_KERNEL);
+	engine_conf->errloc = kmalloc_objs(*engine_conf->errloc, t);
 	if (!engine_conf->eccmask || !engine_conf->errloc) {
 		ret = -ENOMEM;
 		goto cleanup;
@@ -227,7 +226,7 @@ int nand_ecc_sw_bch_init_ctx(struct nand_device *nand)
 		return -EINVAL;
 	}
 
-	engine_conf = kzalloc(sizeof(*engine_conf), GFP_KERNEL);
+	engine_conf = kzalloc_obj(*engine_conf);
 	if (!engine_conf)
 		return -ENOMEM;
 
@@ -268,6 +267,7 @@ free_bufs:
 	kfree(engine_conf->calc_buf);
 	kfree(engine_conf->code_buf);
 free_engine_conf:
+	nand->ecc.ctx.priv = NULL;
 	kfree(engine_conf);
 
 	return ret;
@@ -283,6 +283,7 @@ void nand_ecc_sw_bch_cleanup_ctx(struct nand_device *nand)
 		nand_ecc_cleanup_req_tweaking(&engine_conf->req_ctx);
 		kfree(engine_conf->calc_buf);
 		kfree(engine_conf->code_buf);
+		nand->ecc.ctx.priv = NULL;
 		kfree(engine_conf);
 	}
 }

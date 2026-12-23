@@ -13,12 +13,12 @@
 #include <linux/iopoll.h>
 #include <linux/irq.h>
 #include <linux/jiffies.h>
-#include <linux/kernel.h>
 #include <linux/mfd/syscon.h>
 #include <linux/module.h>
 #include <linux/of.h>
 #include <linux/platform_device.h>
 #include <linux/regmap.h>
+#include <linux/units.h>
 
 enum i2c_mode {
 	I2C_MASTER,
@@ -260,8 +260,8 @@ static const int npcm_i2caddr[I2C_NUM_OWN_ADDR] = {
 #define SCLFRQ_7_TO_8			GENMASK(8, 7)
 
 /* supported clk settings. values in Hz. */
-#define I2C_FREQ_MIN_HZ			10000
-#define I2C_FREQ_MAX_HZ			I2C_MAX_FAST_MODE_PLUS_FREQ
+#define I2C_FREQ_MIN_HZ			(10 * HZ_PER_KHZ)
+#define I2C_FREQ_MAX_HZ			(100 * HZ_PER_KHZ)
 
 struct smb_timing_t {
 	u32 core_clk;
@@ -1384,7 +1384,7 @@ static irqreturn_t npcm_i2c_int_slave_handler(struct npcm_i2c *bus)
 		 */
 		bus->operation = I2C_NO_OPER;
 		bus->own_slave_addr = 0xFF;
-		i2c_slave_event(bus->slave, I2C_SLAVE_STOP, 0);
+		i2c_slave_event(bus->slave, I2C_SLAVE_STOP, NULL);
 		iowrite8(NPCM_I2CST_SLVSTP, bus->reg + NPCM_I2CST);
 		if (bus->fifo_use) {
 			npcm_i2c_clear_fifo_int(bus);
@@ -2500,7 +2500,7 @@ static int npcm_i2c_probe_bus(struct platform_device *pdev)
 	int irq;
 	int ret;
 
-	bus = devm_kzalloc(&pdev->dev, sizeof(*bus), GFP_KERNEL);
+	bus = devm_kzalloc_obj(&pdev->dev, *bus);
 	if (!bus)
 		return -ENOMEM;
 

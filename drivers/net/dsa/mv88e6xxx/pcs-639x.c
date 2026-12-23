@@ -67,7 +67,7 @@ mv88e639x_pcs_alloc(struct device *dev, struct mii_bus *bus, unsigned int addr,
 {
 	struct mv88e639x_pcs *mpcs;
 
-	mpcs = kzalloc(sizeof(*mpcs), GFP_KERNEL);
+	mpcs = kzalloc_obj(*mpcs);
 	if (!mpcs)
 		return NULL;
 
@@ -581,12 +581,15 @@ static int mv88e6390_pcs_init(struct mv88e6xxx_chip *chip, int port)
 	 */
 	err = mv88e6390_pcs_enable_checker(mpcs);
 	if (err)
-		goto err_free;
+		goto err_free_irq;
 
 	chip->ports[port].pcs_private = mpcs;
 
 	return 0;
 
+err_free_irq:
+	if (mpcs->irq)
+		free_irq(mpcs->irq, mpcs);
 err_free:
 	kfree(mpcs);
 	return err;

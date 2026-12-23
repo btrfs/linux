@@ -355,7 +355,7 @@ static void *ocrdma_init_emb_mqe(u8 opcode, u32 cmd_len)
 {
 	struct ocrdma_mqe *mqe;
 
-	mqe = kzalloc(sizeof(struct ocrdma_mqe), GFP_KERNEL);
+	mqe = kzalloc_obj(struct ocrdma_mqe);
 	if (!mqe)
 		return NULL;
 	mqe->hdr.spcl_sge_cnt_emb |=
@@ -518,6 +518,7 @@ static void ocrdma_destroy_eqs(struct ocrdma_dev *dev)
 
 	for (i = 0; i < dev->eq_cnt; i++)
 		ocrdma_destroy_eq(dev, &dev->eq_tbl[i]);
+	kfree(dev->eq_tbl);
 }
 
 static int ocrdma_mbx_mq_cq_create(struct ocrdma_dev *dev,
@@ -1289,7 +1290,7 @@ int ocrdma_mbx_rdma_stats(struct ocrdma_dev *dev, bool reset)
 	struct ocrdma_rdma_stats_resp *old_stats;
 	int status;
 
-	old_stats = kmalloc(sizeof(*old_stats), GFP_KERNEL);
+	old_stats = kmalloc_obj(*old_stats);
 	if (old_stats == NULL)
 		return -ENOMEM;
 
@@ -1332,7 +1333,7 @@ static int ocrdma_mbx_get_ctrl_attribs(struct ocrdma_dev *dev)
 	struct ocrdma_get_ctrl_attribs_rsp *ctrl_attr_rsp;
 	struct mgmt_hba_attribs *hba_attribs;
 
-	mqe = kzalloc(sizeof(struct ocrdma_mqe), GFP_KERNEL);
+	mqe = kzalloc_obj(struct ocrdma_mqe);
 	if (!mqe)
 		return status;
 
@@ -1592,8 +1593,7 @@ void ocrdma_alloc_pd_pool(struct ocrdma_dev *dev)
 {
 	int status;
 
-	dev->pd_mgr = kzalloc(sizeof(struct ocrdma_pd_resource_mgr),
-			      GFP_KERNEL);
+	dev->pd_mgr = kzalloc_obj(struct ocrdma_pd_resource_mgr);
 	if (!dev->pd_mgr)
 		return;
 
@@ -2069,8 +2069,10 @@ int ocrdma_reg_mr(struct ocrdma_dev *dev,
 		if (status)
 			break;
 	}
-	if (status)
+	if (status) {
 		pr_err("%s() err. status=%d\n", __func__, status);
+		ocrdma_mbx_dealloc_lkey(dev, hwmr->fr_mr, hwmr->lkey);
+	}
 
 	return status;
 }
@@ -3082,7 +3084,7 @@ static int ocrdma_create_eqs(struct ocrdma_dev *dev)
 	if (!num_eq)
 		return -EINVAL;
 
-	dev->eq_tbl = kcalloc(num_eq, sizeof(struct ocrdma_eq), GFP_KERNEL);
+	dev->eq_tbl = kzalloc_objs(struct ocrdma_eq, num_eq);
 	if (!dev->eq_tbl)
 		return -ENOMEM;
 
@@ -3099,8 +3101,10 @@ static int ocrdma_create_eqs(struct ocrdma_dev *dev)
 		status = request_irq(irq, ocrdma_irq_handler, flags,
 				     dev->eq_tbl[i].irq_name,
 				     &dev->eq_tbl[i]);
-		if (status)
+		if (status) {
+			_ocrdma_destroy_eq(dev, &dev->eq_tbl[i]);
 			goto done;
+		}
 		dev->eq_cnt += 1;
 	}
 	/* one eq is sufficient for data path to work */

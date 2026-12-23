@@ -4,10 +4,6 @@
  *
  * Copyright (C) 2015, Google, Inc.
  * Copyright (C) 2015, Motorola Mobility.
- *
- * Originally written by Michael Halcrow, 2015.
- * Modified by Jaegeuk Kim, 2015.
- * Modified by Eric Biggers, 2019 for v2 policy support.
  */
 
 #include <linux/export.h>
@@ -154,10 +150,9 @@ static bool supported_iv_ino_lblk_policy(const struct fscrypt_policy_v2 *policy,
 
 	/*
 	 * IV_INO_LBLK_64 and IV_INO_LBLK_32 both require that inode numbers fit
-	 * in 32 bits.  In principle, IV_INO_LBLK_32 could support longer inode
-	 * numbers because it hashes the inode number; however, currently the
-	 * inode number is gotten from inode::i_ino which is 'unsigned long'.
-	 * So for now the implementation limit is 32 bits.
+	 * in 32 bits.  (In principle, IV_INO_LBLK_32 could support longer inode
+	 * numbers because it hashes the inode number.  For now, it uses the
+	 * same limit as IV_INO_LBLK_64 for simplicity.)
 	 */
 	if (!sb->s_cop->has_32bit_inodes) {
 		fscrypt_warn(inode,
@@ -177,6 +172,23 @@ static bool supported_iv_ino_lblk_policy(const struct fscrypt_policy_v2 *policy,
 			     type, sb->s_id);
 		return false;
 	}
+
+	/*
+	 * IV_INO_LBLK_32 isn't compatible with blk-crypto when
+	 * s_blocksize != PAGE_SIZE.  In that case the DUN can wrap around in
+	 * the middle of a page, but sometimes fscrypt_mergeable_bio() is called
+	 * only for the first block per page.  Since IV_INO_LBLK_32 exists only
+	 * to support inline encryption hardware that is limited to 32-bit DUNs,
+	 * just disallow IV_INO_LBLK_32 with s_blocksize != PAGE_SIZE entirely.
+	 */
+	if ((policy->flags & FSCRYPT_POLICY_FLAG_IV_INO_LBLK_32) &&
+	    sb->s_blocksize != PAGE_SIZE) {
+		fscrypt_warn(inode,
+			     "Can't use %s policy on filesystem '%s' with block size != PAGE_SIZE",
+			     type, sb->s_id);
+		return false;
+	}
+
 	return true;
 }
 
@@ -263,7 +275,7 @@ static bool fscrypt_supported_v2_policy(const struct fscrypt_policy_v2 *policy,
 		    (policy->flags & FSCRYPT_POLICY_FLAG_IV_INO_LBLK_32)) {
 			/*
 			 * Not safe to enable yet, as we need to ensure that DUN
-			 * wraparound can only occur on a FS block boundary.
+			 * wraparound can only occur on an FS block boundary.
 			 */
 			fscrypt_warn(inode,
 				     "Sub-block data units not yet supported with IV_INO_LBLK_32");
@@ -295,9 +307,9 @@ static bool fscrypt_supported_v2_policy(const struct fscrypt_policy_v2 *policy,
  * @inode: the inode on which the policy will be used
  *
  * Given an encryption policy, check whether all its encryption modes and other
- * settings are supported by this kernel on the given inode.  (But we don't
- * currently don't check for crypto API support here, so attempting to use an
- * algorithm not configured into the crypto API will still fail later.)
+ * settings are supported by this kernel on the given inode.  (But we currently
+ * don't check for crypto API or blk-crypto support here, so attempting to use
+ * an algorithm not configured into the kernel will still fail later.)
  *
  * Return: %true if supported, else %false
  */
@@ -377,11 +389,11 @@ static int fscrypt_new_context(union fscrypt_context *ctx_u,
  *
  * Given an fscrypt_context, build the corresponding fscrypt_policy.
  *
- * Return: 0 on success, or -EINVAL if the fscrypt_context has an unrecognized
- * version number or size.
- *
  * This does *not* validate the settings within the policy itself, e.g. the
  * modes, flags, and reserved bits.  Use fscrypt_supported_policy() for that.
+ *
+ * Return: 0 on success, or -EINVAL if the fscrypt_context has an unrecognized
+ * version number or size.
  */
 int fscrypt_policy_from_context(union fscrypt_policy *policy_u,
 				const union fscrypt_context *ctx_u,
@@ -507,7 +519,6 @@ int fscrypt_ioctl_set_policy(struct file *filp, const void __user *arg)
 	union fscrypt_policy policy;
 	union fscrypt_policy existing_policy;
 	struct inode *inode = file_inode(filp);
-	u8 version;
 	int size;
 	int ret;
 
@@ -518,23 +529,11 @@ int fscrypt_ioctl_set_policy(struct file *filp, const void __user *arg)
 	if (size <= 0)
 		return -EINVAL;
 
-	/*
-	 * We should just copy the remaining 'size - 1' bytes here, but a
-	 * bizarre bug in gcc 7 and earlier (fixed by gcc r255731) causes gcc to
-	 * think that size can be 0 here (despite the check above!) *and* that
-	 * it's a compile-time constant.  Thus it would think copy_from_user()
-	 * is passed compile-time constant ULONG_MAX, causing the compile-time
-	 * buffer overflow check to fail, breaking the build. This only occurred
-	 * when building an i386 kernel with -Os and branch profiling enabled.
-	 *
-	 * Work around it by just copying the first byte again...
-	 */
-	version = policy.version;
-	if (copy_from_user(&policy, arg, size))
+	if (copy_from_user((u8 *)&policy + 1, (const u8 __user *)arg + 1,
+			   size - 1))
 		return -EFAULT;
-	policy.version = version;
 
-	if (!inode_owner_or_capable(&nop_mnt_idmap, inode))
+	if (!inode_owner_or_capable(file_mnt_idmap(filp), inode))
 		return -EACCES;
 
 	ret = mnt_want_write_file(filp);
@@ -549,6 +548,8 @@ int fscrypt_ioctl_set_policy(struct file *filp, const void __user *arg)
 			ret = -ENOTDIR;
 		else if (IS_DEADDIR(inode))
 			ret = -ENOENT;
+		else if (IS_IMMUTABLE(inode) || IS_APPEND(inode))
+			ret = -EPERM;
 		else if (!inode->i_sb->s_cop->empty_dir(inode))
 			ret = -ENOTEMPTY;
 		else
@@ -640,7 +641,6 @@ EXPORT_SYMBOL_GPL(fscrypt_ioctl_get_nonce);
 /**
  * fscrypt_has_permitted_context() - is a file's encryption policy permitted
  *				     within its directory?
- *
  * @parent: inode for parent directory
  * @child: inode for file being looked up, opened, or linked into @parent
  *
@@ -684,7 +684,7 @@ int fscrypt_has_permitted_context(struct inode *parent, struct inode *child)
 	 * Performance-wise this is not a big deal because we already don't
 	 * really optimize for file access without the key (to the extent that
 	 * such access is even possible), given that any attempted access
-	 * already causes a fscrypt_context retrieval and keyring search.
+	 * already causes an fscrypt_context retrieval and keyring search.
 	 *
 	 * In any case, if an unexpected error occurs, fall back to "forbidden".
 	 */
@@ -813,7 +813,7 @@ int fscrypt_parse_test_dummy_encryption(const struct fs_parameter *param,
 	if (param->type == fs_value_is_string && *param->string)
 		arg = param->string;
 
-	policy = kzalloc(sizeof(*policy), GFP_KERNEL);
+	policy = kzalloc_obj(*policy);
 	if (!policy)
 		return -ENOMEM;
 

@@ -45,7 +45,7 @@
 #define FF_S302M_DEFAULT_PTS_OFFSET 100000
 
 /* Used by the tone generator: number of samples for PI */
-#define PI		180
+#define PI_SAMPLES		180
 
 static const u8 reverse[256] = {
 	/* from ffmpeg */
@@ -148,7 +148,7 @@ static struct vidtv_access_unit *vidtv_s302m_access_unit_init(struct vidtv_acces
 {
 	struct vidtv_access_unit *au;
 
-	au = kzalloc(sizeof(*au), GFP_KERNEL);
+	au = kzalloc_obj(*au);
 	if (!au)
 		return NULL;
 
@@ -176,7 +176,7 @@ static void vidtv_s302m_access_unit_destroy(struct vidtv_encoder *e)
 	e->access_units = NULL;
 }
 
-static void vidtv_s302m_alloc_au(struct vidtv_encoder *e)
+static int vidtv_s302m_alloc_au(struct vidtv_encoder *e)
 {
 	struct vidtv_access_unit *sync_au = NULL;
 	struct vidtv_access_unit *temp = NULL;
@@ -186,16 +186,25 @@ static void vidtv_s302m_alloc_au(struct vidtv_encoder *e)
 
 		while (sync_au) {
 			temp = vidtv_s302m_access_unit_init(e->access_units);
+			if (!temp) {
+				vidtv_s302m_access_unit_destroy(e);
+				return -ENOMEM;
+			}
+
 			if (!e->access_units)
 				e->access_units = temp;
 
 			sync_au = sync_au->next;
 		}
 
-		return;
+		return 0;
 	}
 
 	e->access_units = vidtv_s302m_access_unit_init(NULL);
+	if (!e->access_units)
+		return -ENOMEM;
+
+	return 0;
 }
 
 static void
@@ -259,10 +268,10 @@ static u16 vidtv_s302m_get_sample(struct vidtv_encoder *e)
 		if (!ctx->last_tone)
 			return 0x8000;
 
-		pos = (2 * PI * ctx->note_offset * ctx->last_tone) / S302M_SAMPLING_RATE_HZ;
+		pos = (2 * PI_SAMPLES * ctx->note_offset * ctx->last_tone) / S302M_SAMPLING_RATE_HZ;
 		ctx->note_offset++;
 
-		return (fixp_sin32(pos % (2 * PI)) >> 16) + 0x8000;
+		return (fixp_sin32(pos % (2 * PI_SAMPLES)) >> 16) + 0x8000;
 	}
 
 	/* bug somewhere */
@@ -405,7 +414,8 @@ static void *vidtv_s302m_encode(struct vidtv_encoder *e)
 	 */
 
 	vidtv_s302m_access_unit_destroy(e);
-	vidtv_s302m_alloc_au(e);
+	if (vidtv_s302m_alloc_au(e))
+		return NULL;
 
 	if (e->sync && e->sync->is_video_encoder) {
 		vidtv_s302m_compute_sample_count_from_video(e);
@@ -445,7 +455,7 @@ struct vidtv_encoder
 	struct vidtv_s302m_ctx *ctx;
 	struct vidtv_encoder *e;
 
-	e = kzalloc(sizeof(*e), GFP_KERNEL);
+	e = kzalloc_obj(*e);
 	if (!e)
 		return NULL;
 

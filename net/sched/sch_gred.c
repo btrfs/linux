@@ -179,7 +179,7 @@ static int gred_enqueue(struct sk_buff *skb, struct Qdisc *sch,
 			 * if no default DP has been configured. This
 			 * allows for DP flows to be left untouched.
 			 */
-			if (likely(sch->qstats.backlog + qdisc_pkt_len(skb) <=
+			if (likely((u64)sch->qstats.backlog + qdisc_pkt_len(skb) <=
 					sch->limit))
 				return qdisc_enqueue_tail(skb, sch);
 			else
@@ -244,17 +244,17 @@ static int gred_enqueue(struct sk_buff *skb, struct Qdisc *sch,
 		break;
 	}
 
-	if (gred_backlog(t, q, sch) + qdisc_pkt_len(skb) <= q->limit) {
+	if ((u64)gred_backlog(t, q, sch) + qdisc_pkt_len(skb) <= q->limit) {
 		q->backlog += qdisc_pkt_len(skb);
 		return qdisc_enqueue_tail(skb, sch);
 	}
 
 	q->stats.pdrop++;
 drop:
-	return qdisc_drop_reason(skb, sch, to_free, SKB_DROP_REASON_QDISC_OVERLIMIT);
+	return qdisc_drop_reason(skb, sch, to_free, QDISC_DROP_OVERLIMIT);
 
 congestion_drop:
-	qdisc_drop_reason(skb, sch, to_free, SKB_DROP_REASON_QDISC_CONGESTED);
+	qdisc_drop_reason(skb, sch, to_free, QDISC_DROP_CONGESTED);
 	return NET_XMIT_CN;
 }
 
@@ -359,7 +359,7 @@ static int gred_offload_dump_stats(struct Qdisc *sch)
 	unsigned int i;
 	int ret;
 
-	hw_stats = kzalloc(sizeof(*hw_stats), GFP_KERNEL);
+	hw_stats = kzalloc_obj(*hw_stats);
 	if (!hw_stats)
 		return -ENOMEM;
 
@@ -388,8 +388,8 @@ static int gred_offload_dump_stats(struct Qdisc *sch)
 		bytes += u64_stats_read(&hw_stats->stats.bstats[i].bytes);
 		packets += u64_stats_read(&hw_stats->stats.bstats[i].packets);
 		sch->qstats.qlen += hw_stats->stats.qstats[i].qlen;
-		sch->qstats.backlog += hw_stats->stats.qstats[i].backlog;
-		sch->qstats.drops += hw_stats->stats.qstats[i].drops;
+		qstats_backlog_add(sch, hw_stats->stats.qstats[i].backlog);
+		__qdisc_qstats_drop(sch, hw_stats->stats.qstats[i].drops);
 		sch->qstats.requeues += hw_stats->stats.qstats[i].requeues;
 		sch->qstats.overlimits += hw_stats->stats.qstats[i].overlimits;
 	}
@@ -406,6 +406,7 @@ static inline void gred_destroy_vq(struct gred_sched_data *q)
 }
 
 static int gred_change_table_def(struct Qdisc *sch, struct nlattr *dps,
+				 struct nlattr *limit,
 				 struct netlink_ext_ack *extack)
 {
 	struct gred_sched *table = qdisc_priv(sch);
@@ -437,17 +438,12 @@ static int gred_change_table_def(struct Qdisc *sch, struct nlattr *dps,
 	}
 
 	sch_tree_lock(sch);
+	if (limit)
+		sch->limit = nla_get_u32(limit);
 	table->DPs = sopt->DPs;
 	table->def = sopt->def_DP;
 	red_flags_changed = table->red_flags != sopt->flags;
 	table->red_flags = sopt->flags;
-
-	/*
-	 * Every entry point to GRED is synchronized with the above code
-	 * and the DP is checked against DPs, i.e. shadowed VQs can no
-	 * longer be found so we can unlock right here.
-	 */
-	sch_tree_unlock(sch);
 
 	if (sopt->grio) {
 		gred_enable_rio_mode(table);
@@ -473,6 +469,15 @@ static int gred_change_table_def(struct Qdisc *sch, struct nlattr *dps,
 			table->tab[i] = NULL;
 		}
 	}
+
+	/*
+	 * Keep the lock until every field the datapath reads (the limit,
+	 * RIO/WRED mode bits, the per-VQ red_flags and the tab[] slots)
+	 * has been updated: gred_enqueue()/gred_dequeue() read them under
+	 * the same lock, so publishing them after the unlock races with
+	 * the enqueue path.
+	 */
+	sch_tree_unlock(sch);
 
 	gred_offload(sch, TC_GRED_REPLACE);
 	return 0;
@@ -656,9 +661,8 @@ static int gred_change(struct Qdisc *sch, struct nlattr *opt,
 		return err;
 
 	if (tb[TCA_GRED_PARMS] == NULL && tb[TCA_GRED_STAB] == NULL) {
-		if (tb[TCA_GRED_LIMIT] != NULL)
-			sch->limit = nla_get_u32(tb[TCA_GRED_LIMIT]);
-		return gred_change_table_def(sch, tb[TCA_GRED_DPS], extack);
+		return gred_change_table_def(sch, tb[TCA_GRED_DPS],
+					     tb[TCA_GRED_LIMIT], extack);
 	}
 
 	if (tb[TCA_GRED_PARMS] == NULL ||
@@ -700,7 +704,7 @@ static int gred_change(struct Qdisc *sch, struct nlattr *opt,
 			prio = ctl->prio;
 	}
 
-	prealloc = kzalloc(sizeof(*prealloc), GFP_KERNEL);
+	prealloc = kzalloc_obj(*prealloc);
 	sch_tree_lock(sch);
 
 	err = gred_change_vq(sch, ctl->DP, ctl, prio, stab, max_P, &prealloc,
@@ -750,19 +754,18 @@ static int gred_init(struct Qdisc *sch, struct nlattr *opt,
 		return -EINVAL;
 	}
 
-	if (tb[TCA_GRED_LIMIT])
-		sch->limit = nla_get_u32(tb[TCA_GRED_LIMIT]);
-	else
+	if (!tb[TCA_GRED_LIMIT])
 		sch->limit = qdisc_dev(sch)->tx_queue_len
 		             * psched_mtu(qdisc_dev(sch));
 
 	if (qdisc_dev(sch)->netdev_ops->ndo_setup_tc) {
-		table->opt = kzalloc(sizeof(*table->opt), GFP_KERNEL);
+		table->opt = kzalloc_obj(*table->opt);
 		if (!table->opt)
 			return -ENOMEM;
 	}
 
-	return gred_change_table_def(sch, tb[TCA_GRED_DPS], extack);
+	return gred_change_table_def(sch, tb[TCA_GRED_DPS],
+				     tb[TCA_GRED_LIMIT], extack);
 }
 
 static int gred_dump(struct Qdisc *sch, struct sk_buff *skb)

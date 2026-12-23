@@ -33,7 +33,7 @@
 
 #include "q40.h"
 
-static void q40_get_model(char *model);
+static void q40_get_model(char *model, size_t model_size);
 
 static int q40_hwclk(int, struct rtc_time *);
 static int q40_get_rtc_pll(struct rtc_pll_info *pll);
@@ -74,7 +74,6 @@ static int __init q40_debug_setup(char *arg)
 {
 	/* useful for early debugging stages - writes kernel messages into SRAM */
 	if (MACH_IS_Q40 && !strncmp(arg, "mem", 3)) {
-		/*pr_info("using NVRAM debug, q40_mem_cptr=%p\n",q40_mem_cptr);*/
 		_cpleft = 2000 - ((long)q40_mem_cptr-0xff020000) / 4;
 		register_console(&q40_console_driver);
 	}
@@ -82,20 +81,6 @@ static int __init q40_debug_setup(char *arg)
 }
 
 early_param("debug", q40_debug_setup);
-
-#if 0
-void printq40(char *str)
-{
-	int l = strlen(str);
-	char *p = q40_mem_cptr;
-
-	while (l-- > 0 && _cpleft-- > 0) {
-		*p = *str++;
-		p += 4;
-	}
-	q40_mem_cptr = p;
-}
-#endif
 
 static int halted;
 
@@ -134,9 +119,9 @@ static void q40_halt(void)
 		;
 }
 
-static void q40_get_model(char *model)
+static void q40_get_model(char *model, size_t model_size)
 {
-	sprintf(model, "Q40");
+	strscpy(model, "Q40", model_size);
 }
 
 static unsigned int serports[] =

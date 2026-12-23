@@ -81,6 +81,8 @@ all_substreams_zero(struct snd_pcm_substream **subs)
 	return 1;
 }
 
+static void stream_stop(struct snd_usb_caiaqdev *cdev);
+
 static int stream_start(struct snd_usb_caiaqdev *cdev)
 {
 	int i, ret;
@@ -104,7 +106,7 @@ static int stream_start(struct snd_usb_caiaqdev *cdev)
 		if (ret) {
 			dev_err(dev, "unable to trigger read #%d! (ret %d)\n",
 				i, ret);
-			cdev->streaming = 0;
+			stream_stop(cdev);
 			return -EPIPE;
 		}
 	}
@@ -151,6 +153,7 @@ static int snd_usb_caiaq_substream_close(struct snd_pcm_substream *substream)
 	struct device *dev = caiaqdev_to_dev(cdev);
 
 	dev_dbg(dev, "%s(%p)\n", __func__, substream);
+	guard(mutex)(&cdev->stream_mutex);
 	if (all_substreams_zero(cdev->sub_playback) &&
 	    all_substreams_zero(cdev->sub_capture)) {
 		/* when the last client has stopped streaming,
@@ -214,6 +217,8 @@ static int snd_usb_caiaq_pcm_prepare(struct snd_pcm_substream *substream)
 		cdev->period_in_count[index] = in_pos;
 		cdev->audio_in_buf_pos[index] = in_pos;
 	}
+
+	guard(mutex)(&cdev->stream_mutex);
 
 	if (cdev->streaming)
 		return 0;
@@ -332,13 +337,14 @@ static void read_in_urb_mode0(struct snd_usb_caiaqdev *cdev,
 			      const struct usb_iso_packet_descriptor *iso)
 {
 	unsigned char *usb_buf = urb->transfer_buffer + iso->offset;
+	unsigned int len = rounddown(iso->actual_length, cdev->n_streams);
 	struct snd_pcm_substream *sub;
 	int stream, i;
 
 	if (all_substreams_zero(cdev->sub_capture))
 		return;
 
-	for (i = 0; i < iso->actual_length;) {
+	for (i = 0; i < len;) {
 		for (stream = 0; stream < cdev->n_streams; stream++, i++) {
 			sub = cdev->sub_capture[stream];
 			if (sub) {
@@ -360,11 +366,13 @@ static void read_in_urb_mode2(struct snd_usb_caiaqdev *cdev,
 			      const struct usb_iso_packet_descriptor *iso)
 {
 	unsigned char *usb_buf = urb->transfer_buffer + iso->offset;
+	unsigned int len = rounddown(iso->actual_length,
+				     cdev->n_streams * BYTES_PER_SAMPLE_USB);
 	unsigned char check_byte;
 	struct snd_pcm_substream *sub;
 	int stream, i;
 
-	for (i = 0; i < iso->actual_length;) {
+	for (i = 0; i < len;) {
 		if (i % (cdev->n_streams * BYTES_PER_SAMPLE_USB) == 0) {
 			for (stream = 0;
 			     stream < cdev->n_streams;
@@ -407,6 +415,8 @@ static void read_in_urb_mode3(struct snd_usb_caiaqdev *cdev,
 			      const struct usb_iso_packet_descriptor *iso)
 {
 	unsigned char *usb_buf = urb->transfer_buffer + iso->offset;
+	unsigned int len = rounddown(iso->actual_length, cdev->n_streams *
+				     BYTES_PER_SAMPLE_USB * CHANNELS_PER_STREAM);
 	struct device *dev = caiaqdev_to_dev(cdev);
 	int stream, i;
 
@@ -414,7 +424,7 @@ static void read_in_urb_mode3(struct snd_usb_caiaqdev *cdev,
 	if (iso->actual_length % (BYTES_PER_SAMPLE_USB * CHANNELS_PER_STREAM))
 		return;
 
-	for (i = 0; i < iso->actual_length;) {
+	for (i = 0; i < len;) {
 		for (stream = 0; stream < cdev->n_streams; stream++) {
 			struct snd_pcm_substream *sub = cdev->sub_capture[stream];
 			char *audio_buf = NULL;
@@ -495,10 +505,11 @@ static void fill_out_urb_mode_0(struct snd_usb_caiaqdev *cdev,
 				const struct usb_iso_packet_descriptor *iso)
 {
 	unsigned char *usb_buf = urb->transfer_buffer + iso->offset;
+	unsigned int len = rounddown(iso->length, cdev->n_streams);
 	struct snd_pcm_substream *sub;
 	int stream, i;
 
-	for (i = 0; i < iso->length;) {
+	for (i = 0; i < len;) {
 		for (stream = 0; stream < cdev->n_streams; stream++, i++) {
 			sub = cdev->sub_playback[stream];
 			if (sub) {
@@ -516,12 +527,14 @@ static void fill_out_urb_mode_0(struct snd_usb_caiaqdev *cdev,
 		}
 
 		/* fill in the check bytes */
-		if (cdev->spec.data_alignment == 2 &&
+		if (cdev->spec.data_alignment == 2 && i < len &&
 		    i % (cdev->n_streams * BYTES_PER_SAMPLE_USB) ==
 		        (cdev->n_streams * CHANNELS_PER_STREAM))
 			for (stream = 0; stream < cdev->n_streams; stream++, i++)
 				usb_buf[i] = MAKE_CHECKBYTE(cdev, stream, i);
 	}
+
+	memset(usb_buf + len, 0, iso->length - len);
 }
 
 static void fill_out_urb_mode_3(struct snd_usb_caiaqdev *cdev,
@@ -529,9 +542,11 @@ static void fill_out_urb_mode_3(struct snd_usb_caiaqdev *cdev,
 				const struct usb_iso_packet_descriptor *iso)
 {
 	unsigned char *usb_buf = urb->transfer_buffer + iso->offset;
+	unsigned int len = rounddown(iso->length, cdev->n_streams *
+				     BYTES_PER_SAMPLE_USB * CHANNELS_PER_STREAM);
 	int stream, i;
 
-	for (i = 0; i < iso->length;) {
+	for (i = 0; i < len;) {
 		for (stream = 0; stream < cdev->n_streams; stream++) {
 			struct snd_pcm_substream *sub = cdev->sub_playback[stream];
 			char *audio_buf = NULL;
@@ -565,6 +580,8 @@ static void fill_out_urb_mode_3(struct snd_usb_caiaqdev *cdev,
 			}
 		}
 	}
+
+	memset(usb_buf + len, 0, iso->length - len);
 }
 
 static inline void fill_out_urb(struct snd_usb_caiaqdev *cdev,
@@ -681,7 +698,7 @@ static struct urb **alloc_urbs(struct snd_usb_caiaqdev *cdev, int dir, int *ret)
 		usb_sndisocpipe(usb_dev, ENDPOINT_PLAYBACK) :
 		usb_rcvisocpipe(usb_dev, ENDPOINT_CAPTURE);
 
-	urbs = kmalloc_array(N_URBS, sizeof(*urbs), GFP_KERNEL);
+	urbs = kmalloc_objs(*urbs, N_URBS);
 	if (!urbs) {
 		*ret = -ENOMEM;
 		return NULL;
@@ -813,8 +830,7 @@ int snd_usb_caiaq_audio_init(struct snd_usb_caiaqdev *cdev)
 				       NULL, 0, 0);
 
 	cdev->data_cb_info =
-		kmalloc_array(N_URBS, sizeof(struct snd_usb_caiaq_cb_info),
-					GFP_KERNEL);
+		kmalloc_objs(struct snd_usb_caiaq_cb_info, N_URBS);
 
 	if (!cdev->data_cb_info)
 		return -ENOMEM;
@@ -829,16 +845,13 @@ int snd_usb_caiaq_audio_init(struct snd_usb_caiaqdev *cdev)
 
 	cdev->data_urbs_in = alloc_urbs(cdev, SNDRV_PCM_STREAM_CAPTURE, &ret);
 	if (ret < 0) {
-		kfree(cdev->data_cb_info);
-		free_urbs(cdev->data_urbs_in);
+		snd_usb_caiaq_audio_free(cdev);
 		return ret;
 	}
 
 	cdev->data_urbs_out = alloc_urbs(cdev, SNDRV_PCM_STREAM_PLAYBACK, &ret);
 	if (ret < 0) {
-		kfree(cdev->data_cb_info);
-		free_urbs(cdev->data_urbs_in);
-		free_urbs(cdev->data_urbs_out);
+		snd_usb_caiaq_audio_free(cdev);
 		return ret;
 	}
 
@@ -850,6 +863,7 @@ void snd_usb_caiaq_audio_disconnect(struct snd_usb_caiaqdev *cdev)
 	struct device *dev = caiaqdev_to_dev(cdev);
 
 	dev_dbg(dev, "%s(%p)\n", __func__, cdev);
+	guard(mutex)(&cdev->stream_mutex);
 	stream_stop(cdev);
 }
 
@@ -859,6 +873,9 @@ void snd_usb_caiaq_audio_free(struct snd_usb_caiaqdev *cdev)
 
 	dev_dbg(dev, "%s(%p)\n", __func__, cdev);
 	free_urbs(cdev->data_urbs_in);
+	cdev->data_urbs_in = NULL;
 	free_urbs(cdev->data_urbs_out);
+	cdev->data_urbs_out = NULL;
 	kfree(cdev->data_cb_info);
+	cdev->data_cb_info = NULL;
 }

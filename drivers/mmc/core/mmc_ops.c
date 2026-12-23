@@ -319,7 +319,7 @@ int mmc_send_adtc_data(struct mmc_card *card, struct mmc_host *host, u32 opcode,
 
 	if (opcode == MMC_SEND_CSD || opcode == MMC_SEND_CID) {
 		/*
-		 * The spec states that CSR and CID accesses have a timeout
+		 * The spec states that CSD and CID accesses have a timeout
 		 * of 64 clock cycles.
 		 */
 		data.timeout_ns = 0;
@@ -673,7 +673,8 @@ int mmc_switch(struct mmc_card *card, u8 set, u8 index, u8 value,
 }
 EXPORT_SYMBOL_GPL(mmc_switch);
 
-int mmc_send_tuning(struct mmc_host *host, u32 opcode, int *cmd_error)
+int mmc_send_tuning_timeout(struct mmc_host *host, u32 opcode, int *cmd_error,
+			    u32 timeout_ms)
 {
 	struct mmc_request mrq = {};
 	struct mmc_command cmd = {};
@@ -707,12 +708,7 @@ int mmc_send_tuning(struct mmc_host *host, u32 opcode, int *cmd_error)
 	data.blocks = 1;
 	data.flags = MMC_DATA_READ;
 
-	/*
-	 * According to the tuning specs, Tuning process
-	 * is normally shorter 40 executions of CMD19,
-	 * and timeout value should be shorter than 150 ms
-	 */
-	data.timeout_ns = 150 * NSEC_PER_MSEC;
+	data.timeout_ns = timeout_ms * NSEC_PER_MSEC;
 
 	data.sg = &sg;
 	data.sg_len = 1;
@@ -739,6 +735,18 @@ int mmc_send_tuning(struct mmc_host *host, u32 opcode, int *cmd_error)
 out:
 	kfree(data_buf);
 	return err;
+}
+EXPORT_SYMBOL_GPL(mmc_send_tuning_timeout);
+
+int mmc_send_tuning(struct mmc_host *host, u32 opcode, int *cmd_error)
+{
+	/*
+	 * The eMMC and SD specs give the tuning process an overall
+	 * budget of 150 ms.  mmc_send_tuning() simply applies that as
+	 * the timeout of every single tuning command.  Drivers which
+	 * want a different timeout can use mmc_send_tuning_timeout().
+	 */
+	return mmc_send_tuning_timeout(host, opcode, cmd_error, 150);
 }
 EXPORT_SYMBOL_GPL(mmc_send_tuning);
 
@@ -807,11 +815,6 @@ mmc_send_bus_test(struct mmc_card *card, struct mmc_host *host, u8 opcode,
 	cmd.opcode = opcode;
 	cmd.arg = 0;
 
-	/* NOTE HACK:  the MMC_RSP_SPI_R1 is always correct here, but we
-	 * rely on callers to never use this with "native" calls for reading
-	 * CSD or CID.  Native versions of those commands use the R2 type,
-	 * not R1 plus a data block.
-	 */
 	cmd.flags = MMC_RSP_SPI_R1 | MMC_RSP_R1 | MMC_CMD_ADTC;
 
 	data.blksz = len;

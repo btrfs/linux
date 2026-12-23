@@ -1,14 +1,9 @@
+// SPDX-License-Identifier: GPL-2.0-only
 /*
- * drivers/ata/pata_arasan_cf.c
- *
  * Arasan Compact Flash host controller source file
  *
  * Copyright (C) 2011 ST Microelectronics
  * Viresh Kumar <vireshk@kernel.org>
- *
- * This file is licensed under the terms of the GNU General Public
- * License version 2. This program is licensed "as is" without any
- * warranty of any kind, whether express or implied.
  */
 
 /*
@@ -318,7 +313,7 @@ static int cf_init(struct arasan_cf_dev *acdev)
 
 	ret = clk_set_rate(acdev->clk, 166000000);
 	if (ret) {
-		dev_warn(acdev->host->dev, "clock set rate failed");
+		dev_warn(acdev->host->dev, "clock set rate failed\n");
 		clk_disable_unprepare(acdev->clk);
 		return ret;
 	}
@@ -380,7 +375,7 @@ static inline int wait4buf(struct arasan_cf_dev *acdev)
 	if (!wait_for_completion_timeout(&acdev->cf_completion, TIMEOUT)) {
 		u32 rw = acdev->qc->tf.flags & ATA_TFLAG_WRITE;
 
-		dev_err(acdev->host->dev, "%s TimeOut", rw ? "write" : "read");
+		dev_err(acdev->host->dev, "%s TimeOut\n", rw ? "write" : "read");
 		return -ETIMEDOUT;
 	}
 
@@ -400,15 +395,15 @@ dma_xfer(struct arasan_cf_dev *acdev, dma_addr_t src, dma_addr_t dest, u32 len)
 	unsigned long flags = DMA_PREP_INTERRUPT;
 	int ret = 0;
 
-	tx = chan->device->device_prep_dma_memcpy(chan, dest, src, len, flags);
+	tx = dmaengine_prep_dma_memcpy(chan, dest, src, len, flags);
 	if (!tx) {
 		dev_err(acdev->host->dev, "device_prep_dma_memcpy failed\n");
 		return -EAGAIN;
 	}
 
-	tx->callback = dma_callback;
-	tx->callback_param = acdev;
-	cookie = tx->tx_submit(tx);
+	reinit_completion(&acdev->dma_completion);
+	dmaengine_desc_set_callback(tx, dma_callback, NULL, acdev);
+	cookie = dmaengine_submit(tx);
 
 	ret = dma_submit_error(cookie);
 	if (ret) {
@@ -416,11 +411,11 @@ dma_xfer(struct arasan_cf_dev *acdev, dma_addr_t src, dma_addr_t dest, u32 len)
 		return ret;
 	}
 
-	chan->device->device_issue_pending(chan);
+	dma_async_issue_pending(chan);
 
 	/* Wait for DMA to complete */
 	if (!wait_for_completion_timeout(&acdev->dma_completion, TIMEOUT)) {
-		dmaengine_terminate_all(chan);
+		dmaengine_terminate_sync(chan);
 		dev_err(acdev->host->dev, "wait_for_completion_timeout\n");
 		return -ETIMEDOUT;
 	}
@@ -455,6 +450,7 @@ static int sg_xfer(struct arasan_cf_dev *acdev, struct scatterlist *sg)
 	while (sglen) {
 		xfer_cnt = min(sglen, MAX_XFER_COUNT);
 		spin_lock_irqsave(&acdev->host->lock, flags);
+		reinit_completion(&acdev->cf_completion);
 		xfer_ctr = readl(acdev->vbase + XFER_CTR) &
 			~XFER_COUNT_MASK;
 		writel(xfer_ctr | xfer_cnt | XFER_START,
@@ -474,7 +470,7 @@ static int sg_xfer(struct arasan_cf_dev *acdev, struct scatterlist *sg)
 			dma_len = min(xfer_cnt, FIFO_SIZE);
 			ret = dma_xfer(acdev, src, dest, dma_len);
 			if (ret) {
-				dev_err(acdev->host->dev, "dma failed");
+				dev_err(acdev->host->dev, "dma failed\n");
 				goto fail;
 			}
 
@@ -619,26 +615,23 @@ static irqreturn_t arasan_cf_interrupt(int irq, void *dev)
 		acdev->dma_status = ATA_DMA_ERR;
 		writel(readl(acdev->vbase + XFER_CTR) & ~XFER_START,
 				acdev->vbase + XFER_CTR);
-		spin_unlock_irqrestore(&acdev->host->lock, flags);
 		complete(&acdev->cf_completion);
+		spin_unlock_irqrestore(&acdev->host->lock, flags);
 		dev_err(acdev->host->dev, "pio xfer err irq\n");
 		return IRQ_HANDLED;
 	}
 
-	spin_unlock_irqrestore(&acdev->host->lock, flags);
-
 	if (irqsts & BUF_AVAIL_IRQ) {
 		complete(&acdev->cf_completion);
-		return IRQ_HANDLED;
-	}
-
-	if (irqsts & XFER_DONE_IRQ) {
+	} else if (irqsts & XFER_DONE_IRQ) {
 		struct ata_queued_cmd *qc = acdev->qc;
 
 		/* Send Complete only for write */
 		if (qc->tf.flags & ATA_TFLAG_WRITE)
 			complete(&acdev->cf_completion);
 	}
+
+	spin_unlock_irqrestore(&acdev->host->lock, flags);
 
 	return IRQ_HANDLED;
 }
@@ -658,6 +651,7 @@ static void arasan_cf_freeze(struct ata_port *ap)
 }
 
 static void arasan_cf_error_handler(struct ata_port *ap)
+	__must_hold(&ap->host->eh_mutex)
 {
 	struct arasan_cf_dev *acdev = ap->host->private_data;
 
@@ -803,17 +797,7 @@ static int arasan_cf_probe(struct platform_device *pdev)
 	irq_handler_t irq_handler = NULL;
 	int ret;
 
-	res = platform_get_resource(pdev, IORESOURCE_MEM, 0);
-	if (!res)
-		return -EINVAL;
-
-	if (!devm_request_mem_region(&pdev->dev, res->start, resource_size(res),
-				DRIVER_NAME)) {
-		dev_warn(&pdev->dev, "Failed to get memory region resource\n");
-		return -ENOENT;
-	}
-
-	acdev = devm_kzalloc(&pdev->dev, sizeof(*acdev), GFP_KERNEL);
+	acdev = devm_kzalloc_obj(&pdev->dev, *acdev);
 	if (!acdev)
 		return -ENOMEM;
 
@@ -827,22 +811,20 @@ static int arasan_cf_probe(struct platform_device *pdev)
 	 * support only PIO
 	 */
 	ret = platform_get_irq(pdev, 0);
+	if (ret == -EPROBE_DEFER)
+		return ret;
 	if (ret > 0) {
 		acdev->irq = ret;
 		irq_handler = arasan_cf_interrupt;
-	} else	if (ret == -EPROBE_DEFER) {
-		return ret;
 	} else	{
 		quirk |= CF_BROKEN_MWDMA | CF_BROKEN_UDMA;
 	}
 
+	acdev->vbase = devm_platform_get_and_ioremap_resource(pdev, 0, &res);
+	if (IS_ERR(acdev->vbase))
+		return PTR_ERR(acdev->vbase);
+
 	acdev->pbase = res->start;
-	acdev->vbase = devm_ioremap(&pdev->dev, res->start,
-			resource_size(res));
-	if (!acdev->vbase) {
-		dev_warn(&pdev->dev, "ioremap fail\n");
-		return -ENOMEM;
-	}
 
 	acdev->clk = devm_clk_get(&pdev->dev, NULL);
 	if (IS_ERR(acdev->clk)) {
@@ -920,7 +902,7 @@ static int arasan_cf_probe(struct platform_device *pdev)
 static void arasan_cf_remove(struct platform_device *pdev)
 {
 	struct ata_host *host = platform_get_drvdata(pdev);
-	struct arasan_cf_dev *acdev = host->ports[0]->private_data;
+	struct arasan_cf_dev *acdev = host->private_data;
 
 	ata_host_detach(host);
 	cf_exit(acdev);
@@ -930,7 +912,7 @@ static void arasan_cf_remove(struct platform_device *pdev)
 static int arasan_cf_suspend(struct device *dev)
 {
 	struct ata_host *host = dev_get_drvdata(dev);
-	struct arasan_cf_dev *acdev = host->ports[0]->private_data;
+	struct arasan_cf_dev *acdev = host->private_data;
 
 	if (acdev->dma_chan)
 		dmaengine_terminate_all(acdev->dma_chan);
@@ -943,7 +925,7 @@ static int arasan_cf_suspend(struct device *dev)
 static int arasan_cf_resume(struct device *dev)
 {
 	struct ata_host *host = dev_get_drvdata(dev);
-	struct arasan_cf_dev *acdev = host->ports[0]->private_data;
+	struct arasan_cf_dev *acdev = host->private_data;
 
 	cf_init(acdev);
 	ata_host_resume(host);

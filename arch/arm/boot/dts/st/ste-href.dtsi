@@ -8,14 +8,14 @@
 #include "ste-href-family-pinctrl.dtsi"
 
 / {
-	memory {
+	memory@0 {
 		device_type = "memory";
 		reg = <0x00000000 0x20000000>;
 	};
 
 	battery: battery {
 		compatible = "simple-battery";
-		battery-type = "lithium-ion-polymer";
+		device-chemistry = "lithium-ion-polymer";
 	};
 
 	thermal-zones {
@@ -42,6 +42,14 @@
 		pullup-ohm = <230000>;
 		pulldown-ohm = <0>;
 		#thermal-sensor-cells = <0>;
+	};
+
+	pinctrl {
+		sdi0 {
+			sdi0_default_mode: sdi0_default {
+				/* Some boards set additional settings here */
+			};
+		};
 	};
 
 	soc {
@@ -196,7 +204,7 @@
 			non-removable;
 			no-sdio;
 			no-sd;
-			vmmc-supply = <&db8500_vsmps2_reg>;
+			vmmc-supply = <&buck_vio18>;
 			pinctrl-names = "default", "sleep";
 			pinctrl-0 = <&mc2_a_1_default>;
 			pinctrl-1 = <&mc2_a_1_sleep>;
@@ -207,7 +215,7 @@
 		// On-board eMMC
 		mmc@80114000 {
 			arm,primecell-periphid = <0x10480180>;
-		        max-frequency = <100000000>;
+			max-frequency = <100000000>;
 			bus-width = <8>;
 			cap-mmc-highspeed;
 			non-removable;
@@ -242,13 +250,6 @@
 			status = "okay";
 		};
 
-		pinctrl {
-			sdi0 {
-				sdi0_default_mode: sdi0_default {
-					/* Some boards set additional settings here */
-				};
-			};
-		};
 
 		mcde@a0350000 {
 			pinctrl-names = "default", "sleep";

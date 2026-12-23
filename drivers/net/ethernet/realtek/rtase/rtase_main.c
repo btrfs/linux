@@ -61,6 +61,7 @@
 #include <linux/pci.h>
 #include <linux/pm_runtime.h>
 #include <linux/prefetch.h>
+#include <linux/ptp_classify.h>
 #include <linux/rtnetlink.h>
 #include <linux/tcp.h>
 #include <asm/irq.h>
@@ -239,6 +240,8 @@ static void rtase_tx_clear(struct rtase_private *tp)
 		rtase_tx_clear_range(ring, ring->dirty_idx, RTASE_NUM_DESC);
 		ring->cur_idx = 0;
 		ring->dirty_idx = 0;
+
+		netdev_tx_reset_subqueue(tp->dev, i);
 	}
 }
 
@@ -426,15 +429,17 @@ static void rtase_rx_ring_clear(struct page_pool *page_pool,
 				struct rtase_ring *ring)
 {
 	union rtase_rx_desc *desc;
-	struct page *page;
 	u32 i;
 
 	for (i = 0; i < RTASE_NUM_DESC; i++) {
 		desc = ring->desc + sizeof(union rtase_rx_desc) * i;
-		page = virt_to_head_page(ring->data_buf[i]);
 
-		if (ring->data_buf[i])
+		if (ring->data_buf[i]) {
+			struct page *page = virt_to_head_page(ring->data_buf[i]);
+
 			page_pool_put_full_page(page_pool, page, true);
+			ring->data_buf[i] = NULL;
+		}
 
 		rtase_make_unusable_by_asic(desc);
 	}
@@ -611,11 +616,29 @@ static void rtase_rx_clear(struct rtase_private *tp)
 {
 	u32 i;
 
+	if (!tp->page_pool)
+		return;
+
 	for (i = 0; i < tp->func_rx_queue_num; i++)
 		rtase_rx_ring_clear(tp->page_pool, &tp->rx_ring[i]);
 
 	page_pool_destroy(tp->page_pool);
 	tp->page_pool = NULL;
+}
+
+static void rtase_unlink_rings(struct rtase_private *tp)
+{
+	struct rtase_ring *ring, *tmp;
+	u32 i;
+
+	for (i = 0; i < tp->int_nums; i++) {
+		struct rtase_int_vector *ivec = &tp->int_vector[i];
+
+		list_for_each_entry_safe(ring, tmp, &ivec->ring_list, ring_entry) {
+			netif_queue_set_napi(tp->dev, ring->index, ring->type, NULL);
+			list_del(&ring->ring_entry);
+		}
+	}
 }
 
 static int rtase_init_ring(const struct net_device *dev)
@@ -625,6 +648,9 @@ static int rtase_init_ring(const struct net_device *dev)
 	struct page_pool *page_pool;
 	u32 num;
 	u16 i;
+
+	/* Remove old queue associations before rebuilding the rings. */
+	rtase_unlink_rings(tp);
 
 	pp_params.flags = PP_FLAG_DMA_MAP | PP_FLAG_DMA_SYNC_DEV;
 	pp_params.order = 0;
@@ -661,6 +687,7 @@ static int rtase_init_ring(const struct net_device *dev)
 	return 0;
 
 err_out:
+	rtase_unlink_rings(tp);
 	rtase_rx_clear(tp);
 	return -ENOMEM;
 }
@@ -974,6 +1001,9 @@ static void rtase_hw_config(struct net_device *dev)
 	rtase_hw_set_features(dev, dev->features);
 
 	/* enable flow control */
+	reg_data16 = rtase_r16(tp, RTASE_GPHY_STD_00);
+	reg_data16 &= ~(RTASE_TXFLOW_EN | RTASE_RXFLOW_EN);
+	rtase_w16(tp, RTASE_GPHY_STD_00, reg_data16);
 	reg_data16 = rtase_r16(tp, RTASE_CPLUS_CMD);
 	reg_data16 |= (RTASE_FORCE_TXFLOW_EN | RTASE_FORCE_RXFLOW_EN);
 	rtase_w16(tp, RTASE_CPLUS_CMD, reg_data16);
@@ -1132,7 +1162,7 @@ static int rtase_open(struct net_device *dev)
 		ret = request_irq(pdev->irq, rtase_interrupt, 0, dev->name,
 				  ivec);
 		if (ret)
-			goto err_free_all_allocated_mem;
+			goto err_clear_rings;
 	}
 
 	rtase_hw_start(dev);
@@ -1150,7 +1180,9 @@ static int rtase_open(struct net_device *dev)
 err_free_all_allocated_irq:
 	for (j = 0; j < i; j++)
 		free_irq(tp->int_vector[j].irq, &tp->int_vector[j]);
-
+err_clear_rings:
+	rtase_unlink_rings(tp);
+	rtase_rx_clear(tp);
 err_free_all_allocated_mem:
 	rtase_free_desc(tp);
 
@@ -1160,21 +1192,12 @@ err_free_all_allocated_mem:
 static void rtase_down(struct net_device *dev)
 {
 	struct rtase_private *tp = netdev_priv(dev);
-	struct rtase_int_vector *ivec;
-	struct rtase_ring *ring, *tmp;
 	u32 i;
 
-	for (i = 0; i < tp->int_nums; i++) {
-		ivec = &tp->int_vector[i];
-		napi_disable(&ivec->napi);
-		list_for_each_entry_safe(ring, tmp, &ivec->ring_list,
-					 ring_entry) {
-			netif_queue_set_napi(tp->dev, ring->index,
-					     ring->type, NULL);
+	for (i = 0; i < tp->int_nums; i++)
+		napi_disable(&tp->int_vector[i].napi);
 
-			list_del(&ring->ring_entry);
-		}
-	}
+	rtase_unlink_rings(tp);
 
 	netif_tx_disable(dev);
 
@@ -1245,6 +1268,199 @@ static u32 rtase_tx_csum(struct sk_buff *skb, const struct net_device *dev)
 				    RTASE_TCPHO_MASK);
 
 	return csum_cmd;
+}
+
+static enum rtase_parse_result rtase_get_l3_proto(struct sk_buff *skb,
+						  __be16 *proto,
+						  u32 *network_offset)
+{
+	struct vlan_hdr *vh, _vh;
+	struct ethhdr *eh, _eh;
+	u32 offset = ETH_HLEN;
+
+	eh = skb_header_pointer(skb, 0, sizeof(_eh), &_eh);
+	if (!eh)
+		return RTASE_PARSE_DROP;
+
+	*proto = eh->h_proto;
+
+	while (eth_type_vlan(*proto)) {
+		vh = skb_header_pointer(skb, offset, sizeof(_vh), &_vh);
+		if (!vh)
+			return RTASE_PARSE_DROP;
+
+		*proto = vh->h_vlan_encapsulated_proto;
+		offset += VLAN_HLEN;
+	}
+
+	*network_offset = offset;
+
+	return RTASE_PARSE_OK;
+}
+
+static bool rtase_pad_to_transport_len(struct sk_buff *skb,
+				       u32 transport_offset,
+				       u32 pad_to_len)
+{
+	u32 trans_data_len;
+	u32 pad_len;
+
+	trans_data_len = skb->len - transport_offset;
+	if (trans_data_len >= pad_to_len)
+		return true;
+
+	if (skb_is_nonlinear(skb)) {
+		if (skb_linearize(skb))
+			return false;
+	}
+
+	pad_len = pad_to_len - trans_data_len;
+	if (__skb_put_padto(skb, skb->len + pad_len, false))
+		return false;
+
+	return true;
+}
+
+static enum rtase_parse_result rtase_get_transport_offset(struct sk_buff *skb,
+							  u32 *transport_offset,
+							  u8 *transport_proto,
+							  u32 *pad_to_len)
+{
+	enum rtase_parse_result ret;
+	struct ipv6hdr *i6h, _i6h;
+	struct iphdr *ih, _ih;
+	bool non_first_frag;
+	__be16 proto;
+	u32 offset;
+	u32 no;
+
+	ret = rtase_get_l3_proto(skb, &proto, &no);
+	if (ret != RTASE_PARSE_OK)
+		return ret;
+
+	switch (proto) {
+	case htons(ETH_P_IP):
+		ih = skb_header_pointer(skb, no, sizeof(_ih), &_ih);
+		if (!ih)
+			return RTASE_PARSE_DROP;
+
+		if (ih->ihl < 5)
+			return RTASE_PARSE_DROP;
+
+		offset = no + ih->ihl * 4;
+		if (offset > skb->len)
+			return RTASE_PARSE_DROP;
+
+		non_first_frag = ntohs(ih->frag_off) & IP_OFFSET;
+
+		if (ih->protocol == IPPROTO_TCP) {
+			if (skb->len - offset < sizeof(struct tcphdr)) {
+				if (non_first_frag) {
+					*transport_offset = offset;
+					*transport_proto = IPPROTO_TCP;
+					*pad_to_len = sizeof(struct tcphdr);
+
+					return RTASE_PARSE_OK;
+				}
+
+				return RTASE_PARSE_DROP;
+			}
+
+			return RTASE_PARSE_SKIP;
+		}
+
+		if (ih->protocol != IPPROTO_UDP)
+			return RTASE_PARSE_SKIP;
+
+		*transport_offset = offset;
+		*transport_proto = IPPROTO_UDP;
+
+		if (skb->len - offset < sizeof(struct udphdr)) {
+			if (non_first_frag) {
+				*pad_to_len = sizeof(struct udphdr);
+
+				return RTASE_PARSE_OK;
+			}
+
+			return RTASE_PARSE_DROP;
+		}
+
+		return RTASE_PARSE_OK;
+
+	case htons(ETH_P_IPV6):
+		i6h = skb_header_pointer(skb, no, sizeof(_i6h), &_i6h);
+		if (!i6h)
+			return RTASE_PARSE_DROP;
+
+		offset = no + sizeof(*i6h);
+
+		if (i6h->nexthdr == IPPROTO_TCP) {
+			if (skb->len - offset < sizeof(struct tcphdr))
+				return RTASE_PARSE_DROP;
+
+			return RTASE_PARSE_SKIP;
+		}
+
+		if (i6h->nexthdr != IPPROTO_UDP)
+			return RTASE_PARSE_SKIP;
+
+		if (skb->len - offset < sizeof(struct udphdr))
+			return RTASE_PARSE_DROP;
+
+		*transport_offset = offset;
+		*transport_proto = IPPROTO_UDP;
+
+		return RTASE_PARSE_OK;
+
+	default:
+		return RTASE_PARSE_SKIP;
+	}
+}
+
+static bool rtase_skb_pad(struct sk_buff *skb)
+{
+	enum rtase_parse_result ret;
+	u32 transport_offset;
+	__be16 *dest, _dest;
+	u32 trans_data_len;
+	u32 pad_to_len = 0;
+	u8 transport_proto;
+	u16 dest_port;
+
+	ret = rtase_get_transport_offset(skb, &transport_offset,
+					 &transport_proto, &pad_to_len);
+	if (ret == RTASE_PARSE_SKIP) {
+		return true;
+	} else if (ret == RTASE_PARSE_DROP) {
+		netdev_dbg(skb->dev, "drop malformed packet\n");
+		return false;
+	}
+
+	if (pad_to_len &&
+	    !rtase_pad_to_transport_len(skb, transport_offset, pad_to_len))
+		return false;
+
+	if (transport_proto != IPPROTO_UDP)
+		return true;
+
+	trans_data_len = skb->len - transport_offset;
+	if (trans_data_len < offsetof(struct udphdr, len) ||
+	    trans_data_len >= RTASE_MIN_PAD_LEN)
+		return true;
+
+	dest = skb_header_pointer(skb,
+				  transport_offset +
+				  offsetof(struct udphdr, dest),
+				  sizeof(_dest), &_dest);
+	if (!dest)
+		return true;
+
+	dest_port = ntohs(*dest);
+	if (dest_port != PTP_EV_PORT && dest_port != PTP_GEN_PORT)
+		return true;
+
+	return rtase_pad_to_transport_len(skb, transport_offset,
+					  RTASE_MIN_PAD_LEN);
 }
 
 static int rtase_xmit_frags(struct rtase_ring *ring, struct sk_buff *skb,
@@ -1360,6 +1576,9 @@ static netdev_tx_t rtase_start_xmit(struct sk_buff *skb,
 		opts2 |= rtase_tx_csum(skb, dev);
 	}
 
+	if (!rtase_skb_pad(skb))
+		goto err_dma_0;
+
 	frags = rtase_xmit_frags(ring, skb, opts1, opts2);
 	if (unlikely(frags < 0))
 		goto err_dma_0;
@@ -1421,6 +1640,9 @@ static netdev_tx_t rtase_start_xmit(struct sk_buff *skb,
 err_dma_1:
 	ring->skbuff[entry] = NULL;
 	rtase_tx_clear_range(ring, ring->cur_idx + 1, frags);
+	if (frags)
+		/* the frags were cleared above, along with the skb */
+		return NETDEV_TX_OK;
 
 err_dma_0:
 	tp->stats.tx_dropped++;
@@ -1512,10 +1734,7 @@ static void rtase_wait_for_quiescence(const struct net_device *dev)
 static void rtase_sw_reset(struct net_device *dev)
 {
 	struct rtase_private *tp = netdev_priv(dev);
-	struct rtase_ring *ring, *tmp;
-	struct rtase_int_vector *ivec;
 	int ret;
-	u32 i;
 
 	netif_stop_queue(dev);
 	netif_carrier_off(dev);
@@ -1525,17 +1744,6 @@ static void rtase_sw_reset(struct net_device *dev)
 	rtase_wait_for_quiescence(dev);
 	rtase_tx_clear(tp);
 	rtase_rx_clear(tp);
-
-	for (i = 0; i < tp->int_nums; i++) {
-		ivec = &tp->int_vector[i];
-		list_for_each_entry_safe(ring, tmp, &ivec->ring_list,
-					 ring_entry) {
-			netif_queue_set_napi(tp->dev, ring->index,
-					     ring->type, NULL);
-
-			list_del(&ring->ring_entry);
-		}
-	}
 
 	ret = rtase_init_ring(dev);
 	if (ret) {
@@ -1563,8 +1771,9 @@ static void rtase_dump_tally_counter(const struct rtase_private *tp)
 	rtase_w32(tp, RTASE_DTCCR0, cmd);
 	rtase_w32(tp, RTASE_DTCCR0, cmd | RTASE_COUNTER_DUMP);
 
-	err = read_poll_timeout(rtase_r32, val, !(val & RTASE_COUNTER_DUMP),
-				10, 250, false, tp, RTASE_DTCCR0);
+	err = read_poll_timeout_atomic(rtase_r32, val,
+				       !(val & RTASE_COUNTER_DUMP),
+				       10, 250, false, tp, RTASE_DTCCR0);
 
 	if (err == -ETIMEDOUT)
 		netdev_err(tp->dev, "error occurred in dump tally counter\n");

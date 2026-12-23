@@ -10,20 +10,27 @@
  * other counters.
  * It also checks if the userspace accesses to the PMU regsisters honor the
  * PMCR.N value that's set for the guest.
+ * Finally, it checks the overflow status and interrupt on a counter overflow.
  * This test runs only when KVM_CAP_ARM_PMU_V3 is supported on the host.
  */
+#include <arch_timer.h>
+#include <gic.h>
 #include <kvm_util.h>
 #include <processor.h>
 #include <test_util.h>
 #include <vgic.h>
 #include <perf/arm_pmuv3.h>
 #include <linux/bitfield.h>
+#include <linux/psci.h>
 
 /* The max number of the PMU event counters (excluding the cycle counter) */
 #define ARMV8_PMU_MAX_GENERAL_COUNTERS	(ARMV8_PMU_MAX_COUNTERS - 1)
 
 /* The cycle counter bit position that's common among the PMU registers */
 #define ARMV8_PMU_CYCLE_IDX		31
+
+/* The PPI that the PMU interrupt is delivered on */
+#define PMU_IRQ				23
 
 struct vpmu_vm {
 	struct kvm_vm *vm;
@@ -33,20 +40,20 @@ struct vpmu_vm {
 static struct vpmu_vm vpmu_vm;
 
 struct pmreg_sets {
-	uint64_t set_reg_id;
-	uint64_t clr_reg_id;
+	u64 set_reg_id;
+	u64 clr_reg_id;
 };
 
 #define PMREG_SET(set, clr) {.set_reg_id = set, .clr_reg_id = clr}
 
-static uint64_t get_pmcr_n(uint64_t pmcr)
+static u64 get_pmcr_n(u64 pmcr)
 {
 	return FIELD_GET(ARMV8_PMU_PMCR_N, pmcr);
 }
 
-static uint64_t get_counters_mask(uint64_t n)
+static u64 get_counters_mask(u64 n)
 {
-	uint64_t mask = BIT(ARMV8_PMU_CYCLE_IDX);
+	u64 mask = BIT(ARMV8_PMU_CYCLE_IDX);
 
 	if (n)
 		mask |= GENMASK(n - 1, 0);
@@ -89,7 +96,7 @@ static inline void write_sel_evtyper(int sel, unsigned long val)
 
 static void pmu_disable_reset(void)
 {
-	uint64_t pmcr = read_sysreg(pmcr_el0);
+	u64 pmcr = read_sysreg(pmcr_el0);
 
 	/* Reset all counters, disabling them */
 	pmcr &= ~ARMV8_PMU_PMCR_E;
@@ -169,7 +176,7 @@ struct pmc_accessor pmc_accessors[] = {
 
 #define GUEST_ASSERT_BITMAP_REG(regname, mask, set_expected)			 \
 {										 \
-	uint64_t _tval = read_sysreg(regname);					 \
+	u64 _tval = read_sysreg(regname);					 \
 										 \
 	if (set_expected)							 \
 		__GUEST_ASSERT((_tval & mask),					 \
@@ -185,7 +192,7 @@ struct pmc_accessor pmc_accessors[] = {
  * Check if @mask bits in {PMCNTEN,PMINTEN,PMOVS}{SET,CLR} registers
  * are set or cleared as specified in @set_expected.
  */
-static void check_bitmap_pmu_regs(uint64_t mask, bool set_expected)
+static void check_bitmap_pmu_regs(u64 mask, bool set_expected)
 {
 	GUEST_ASSERT_BITMAP_REG(pmcntenset_el0, mask, set_expected);
 	GUEST_ASSERT_BITMAP_REG(pmcntenclr_el0, mask, set_expected);
@@ -207,7 +214,7 @@ static void check_bitmap_pmu_regs(uint64_t mask, bool set_expected)
  */
 static void test_bitmap_pmu_regs(int pmc_idx, bool set_op)
 {
-	uint64_t pmcr_n, test_bit = BIT(pmc_idx);
+	u64 pmcr_n, test_bit = BIT(pmc_idx);
 	bool set_expected = false;
 
 	if (set_op) {
@@ -232,7 +239,7 @@ static void test_bitmap_pmu_regs(int pmc_idx, bool set_op)
  */
 static void test_access_pmc_regs(struct pmc_accessor *acc, int pmc_idx)
 {
-	uint64_t write_data, read_data;
+	u64 write_data, read_data;
 
 	/* Disable all PMCs and reset all PMCs to zero. */
 	pmu_disable_reset();
@@ -287,11 +294,11 @@ static void test_access_pmc_regs(struct pmc_accessor *acc, int pmc_idx)
 }
 
 #define INVALID_EC	(-1ul)
-uint64_t expected_ec = INVALID_EC;
+u64 expected_ec = INVALID_EC;
 
 static void guest_sync_handler(struct ex_regs *regs)
 {
-	uint64_t esr, ec;
+	u64 esr, ec;
 
 	esr = read_sysreg(esr_el1);
 	ec = ESR_ELx_EC(esr);
@@ -351,9 +358,9 @@ static void test_access_invalid_pmc_regs(struct pmc_accessor *acc, int pmc_idx)
  * if reading/writing PMU registers for implemented or unimplemented
  * counters works as expected.
  */
-static void guest_code(uint64_t expected_pmcr_n)
+static void guest_code(u64 expected_pmcr_n)
 {
-	uint64_t pmcr, pmcr_n, unimp_mask;
+	u64 pmcr, pmcr_n, unimp_mask;
 	int i, pmc;
 
 	__GUEST_ASSERT(expected_pmcr_n <= ARMV8_PMU_MAX_GENERAL_COUNTERS,
@@ -402,12 +409,12 @@ static void guest_code(uint64_t expected_pmcr_n)
 static void create_vpmu_vm(void *guest_code)
 {
 	struct kvm_vcpu_init init;
-	uint8_t pmuver, ec;
-	uint64_t dfr0, irq = 23;
+	u8 pmuver, ec;
+	u64 dfr0, irq = PMU_IRQ;
 	struct kvm_device_attr irq_attr = {
 		.group = KVM_ARM_VCPU_PMU_V3_CTRL,
 		.attr = KVM_ARM_VCPU_PMU_V3_IRQ,
-		.addr = (uint64_t)&irq,
+		.addr = (u64)&irq,
 	};
 
 	/* The test creates the vpmu_vm multiple times. Ensure a clean state */
@@ -443,7 +450,7 @@ static void destroy_vpmu_vm(void)
 	kvm_vm_free(vpmu_vm.vm);
 }
 
-static void run_vcpu(struct kvm_vcpu *vcpu, uint64_t pmcr_n)
+static void run_vcpu(struct kvm_vcpu *vcpu, u64 pmcr_n)
 {
 	struct ucall uc;
 
@@ -489,9 +496,9 @@ static void test_create_vpmu_vm_with_nr_counters(unsigned int nr_counters, bool 
  * Create a guest with one vCPU, set the PMCR_EL0.N for the vCPU to @pmcr_n,
  * and run the test.
  */
-static void run_access_test(uint64_t pmcr_n)
+static void run_access_test(u64 pmcr_n)
 {
-	uint64_t sp;
+	u64 sp;
 	struct kvm_vcpu *vcpu;
 	struct kvm_vcpu_init init;
 
@@ -514,7 +521,7 @@ static void run_access_test(uint64_t pmcr_n)
 	aarch64_vcpu_setup(vcpu, &init);
 	vcpu_init_descriptor_tables(vcpu);
 	vcpu_set_reg(vcpu, ctxt_reg_alias(vcpu, SYS_SP_EL1), sp);
-	vcpu_set_reg(vcpu, ARM64_CORE_REG(regs.pc), (uint64_t)guest_code);
+	vcpu_set_reg(vcpu, ARM64_CORE_REG(regs.pc), (u64)guest_code);
 
 	run_vcpu(vcpu, pmcr_n);
 
@@ -531,12 +538,12 @@ static struct pmreg_sets validity_check_reg_sets[] = {
  * Create a VM, and check if KVM handles the userspace accesses of
  * the PMU register sets in @validity_check_reg_sets[] correctly.
  */
-static void run_pmregs_validity_test(uint64_t pmcr_n)
+static void run_pmregs_validity_test(u64 pmcr_n)
 {
 	int i;
 	struct kvm_vcpu *vcpu;
-	uint64_t set_reg_id, clr_reg_id, reg_val;
-	uint64_t valid_counters_mask, max_counters_mask;
+	u64 set_reg_id, clr_reg_id, reg_val;
+	u64 valid_counters_mask, max_counters_mask;
 
 	test_create_vpmu_vm_with_nr_counters(pmcr_n, false);
 	vcpu = vpmu_vm.vcpu;
@@ -588,7 +595,7 @@ static void run_pmregs_validity_test(uint64_t pmcr_n)
  * the vCPU to @pmcr_n, which is larger than the host value.
  * The attempt should fail as @pmcr_n is too big to set for the vCPU.
  */
-static void run_error_test(uint64_t pmcr_n)
+static void run_error_test(u64 pmcr_n)
 {
 	pr_debug("Error test with pmcr_n %lu (larger than the host)\n", pmcr_n);
 
@@ -596,13 +603,216 @@ static void run_error_test(uint64_t pmcr_n)
 	destroy_vpmu_vm();
 }
 
+#define CYCLE_COUNTER		BIT(ARMV8_PMU_CYCLE_IDX)
+#define CHAIN_LOW		BIT(0)
+#define CHAIN_HIGH		BIT(1)
+
+#define NR_OVERFLOWS		8
+#define CYCLES_TO_OVERFLOW	100000
+#define OVERFLOW_TIMEOUT_MS	2000
+
+enum overflow_wait {
+	/* The guest doesn't trap, so it exits on the overflow interrupt. */
+	WAIT_QUIET,
+	WAIT_TRAPPING,
+};
+
+static u64 irq_count, irq_ovs;
+
+static void guest_irq_handler(struct ex_regs *regs)
+{
+	unsigned int intid = gic_get_and_ack_irq();
+
+	if (intid == PMU_IRQ) {
+		WRITE_ONCE(irq_ovs, read_sysreg(pmovsclr_el0));
+		WRITE_ONCE(irq_count, READ_ONCE(irq_count) + 1);
+
+		write_sysreg(CYCLE_COUNTER | CHAIN_LOW | CHAIN_HIGH, pmovsclr_el0);
+		isb();
+	}
+
+	gic_set_eoi(intid);
+}
+
+static void overflow_stop(u64 counters)
+{
+	write_sysreg(counters, pmcntenclr_el0);
+	write_sysreg(counters, pmintenclr_el1);
+	write_sysreg(counters, pmovsclr_el0);
+	isb();
+}
+
+static void overflow_start(u64 counters, u64 irq_counter)
+{
+	WRITE_ONCE(irq_count, 0);
+	WRITE_ONCE(irq_ovs, 0);
+
+	write_sysreg(irq_counter, pmintenset_el1);
+	write_sysreg(counters, pmcntenset_el0);
+	isb();
+}
+
+static void wait_for_overflow(enum overflow_wait wait, u64 counter)
+{
+	u64 deadline = timer_get_cntct(VIRTUAL) + msec_to_cycles(OVERFLOW_TIMEOUT_MS);
+	struct arm_smccc_res res;
+
+	while (!READ_ONCE(irq_count) && timer_get_cntct(VIRTUAL) < deadline) {
+		if (wait == WAIT_TRAPPING)
+			do_smccc(PSCI_0_2_FN_PSCI_VERSION, 0, 0, 0, 0, 0, 0, 0, &res);
+	}
+
+	__GUEST_ASSERT(READ_ONCE(irq_count),
+		       "No interrupt for the overflow of counter 0x%lx", counter);
+	__GUEST_ASSERT(READ_ONCE(irq_ovs) & counter,
+		       "Overflow interrupt for counter 0x%lx with PMOVSCLR_EL0 = 0x%lx",
+		       counter, READ_ONCE(irq_ovs));
+}
+
+static void test_cycle_counter_overflow(enum overflow_wait wait)
+{
+	int i;
+
+	for (i = 0; i < NR_OVERFLOWS; i++) {
+		overflow_stop(CYCLE_COUNTER);
+		write_sysreg(-CYCLES_TO_OVERFLOW, pmccntr_el0);
+		overflow_start(CYCLE_COUNTER, CYCLE_COUNTER);
+
+		wait_for_overflow(wait, CYCLE_COUNTER);
+	}
+
+	overflow_stop(CYCLE_COUNTER);
+}
+
+static void test_overflow_irq_disabled(void)
+{
+	u64 deadline, ovs;
+	int i;
+
+	for (i = 0; i < NR_OVERFLOWS; i++) {
+		overflow_stop(CYCLE_COUNTER);
+		write_sysreg(-CYCLES_TO_OVERFLOW, pmccntr_el0);
+		overflow_start(CYCLE_COUNTER, 0);
+
+		deadline = timer_get_cntct(VIRTUAL) + msec_to_cycles(OVERFLOW_TIMEOUT_MS);
+		do {
+			ovs = read_sysreg(pmovsclr_el0);
+		} while (!(ovs & CYCLE_COUNTER) && timer_get_cntct(VIRTUAL) < deadline);
+
+		/* The handler clears the status bit, so check for an interrupt first. */
+		__GUEST_ASSERT(!READ_ONCE(irq_count),
+			       "Overflow interrupt for the cycle counter with its interrupt disabled");
+		__GUEST_ASSERT(ovs & CYCLE_COUNTER,
+			       "No overflow status for the cycle counter with its interrupt disabled");
+	}
+
+	overflow_stop(CYCLE_COUNTER);
+}
+
+static void test_chained_counter_overflow(enum overflow_wait wait)
+{
+	u64 high;
+	int i;
+
+	write_pmevtypern(0, ARMV8_PMU_INCLUDE_EL2 | ARMV8_PMUV3_PERFCTR_CPU_CYCLES);
+	write_pmevtypern(1, ARMV8_PMU_INCLUDE_EL2 | ARMV8_PMUV3_PERFCTR_CHAIN);
+
+	for (i = 0; i < NR_OVERFLOWS; i++) {
+		overflow_stop(CHAIN_LOW | CHAIN_HIGH);
+		write_pmevcntrn(0, (u32)-CYCLES_TO_OVERFLOW);
+		write_pmevcntrn(1, 0);
+		overflow_start(CHAIN_LOW | CHAIN_HIGH, CHAIN_LOW);
+
+		wait_for_overflow(wait, CHAIN_LOW);
+
+		write_sysreg(CHAIN_LOW | CHAIN_HIGH, pmcntenclr_el0);
+		isb();
+		high = read_pmevcntrn(1);
+		__GUEST_ASSERT(high == 1,
+			       "Chained counter at %lu after one overflow of the counter below it",
+			       high);
+	}
+
+	overflow_stop(CHAIN_LOW | CHAIN_HIGH);
+}
+
+static void guest_overflow_code(void)
+{
+	local_irq_disable();
+	gic_init(GIC_V3, 1);
+	gic_irq_enable(PMU_IRQ);
+
+	/* The bits for implemented counters are reset to UNKNOWN. */
+	write_sysreg(~0ul, pmcntenclr_el0);
+	write_sysreg(~0ul, pmintenclr_el1);
+	write_sysreg(~0ul, pmovsclr_el0);
+
+	/* On a host with NV, the guest runs at EL2, where a counter doesn't count by default. */
+	write_sysreg(ARMV8_PMU_INCLUDE_EL2, pmccfiltr_el0);
+
+	/* Leave PMCR_EL0.LP clear, since a counter chains only if it overflows at 32 bits. */
+	write_sysreg(ARMV8_PMU_PMCR_E | ARMV8_PMU_PMCR_LC, pmcr_el0);
+	isb();
+	local_irq_enable();
+
+	test_cycle_counter_overflow(WAIT_QUIET);
+	test_cycle_counter_overflow(WAIT_TRAPPING);
+	test_overflow_irq_disabled();
+
+	if (get_pmcr_n(read_sysreg(pmcr_el0)) >= 2 &&
+	    (read_sysreg(pmceid0_el0) & BIT(ARMV8_PMUV3_PERFCTR_CPU_CYCLES))) {
+		test_chained_counter_overflow(WAIT_QUIET);
+		test_chained_counter_overflow(WAIT_TRAPPING);
+	} else {
+		/* Tell the host that the chained counters weren't tested. */
+		GUEST_SYNC(0);
+	}
+
+	GUEST_DONE();
+}
+
+/*
+ * Create a guest with one vCPU, and check that it sees the overflow status for
+ * each counter overflow, and takes the PMU interrupt only if it's enabled.
+ */
+static void run_overflow_test(void)
+{
+	struct kvm_vcpu *vcpu;
+	struct ucall uc;
+
+	create_vpmu_vm(guest_overflow_code);
+	vcpu = vpmu_vm.vcpu;
+	vm_install_exception_handler(vpmu_vm.vm, VECTOR_IRQ_CURRENT, guest_irq_handler);
+	vcpu_device_attr_set(vcpu, KVM_ARM_VCPU_PMU_V3_CTRL, KVM_ARM_VCPU_PMU_V3_INIT, NULL);
+
+	do {
+		vcpu_run(vcpu);
+
+		switch (get_ucall(vcpu, &uc)) {
+		case UCALL_ABORT:
+			REPORT_GUEST_ASSERT(uc);
+			break;
+		case UCALL_SYNC:
+			pr_info("Chained counter overflow not tested: needs two event counters and CPU_CYCLES\n");
+			break;
+		case UCALL_DONE:
+			break;
+		default:
+			TEST_FAIL("Unknown ucall %lu", uc.cmd);
+			break;
+		}
+	} while (uc.cmd != UCALL_DONE);
+
+	destroy_vpmu_vm();
+}
+
 /*
  * Return the default number of implemented PMU event counters excluding
  * the cycle counter (i.e. PMCR_EL0.N value) for the guest.
  */
-static uint64_t get_pmcr_n_limit(void)
+static u64 get_pmcr_n_limit(void)
 {
-	uint64_t pmcr;
+	u64 pmcr;
 
 	create_vpmu_vm(guest_code);
 	pmcr = vcpu_get_reg(vpmu_vm.vcpu, KVM_ARM64_SYS_REG(SYS_PMCR_EL0));
@@ -624,7 +834,10 @@ static bool kvm_supports_nr_counters_attr(void)
 
 int main(void)
 {
-	uint64_t i, pmcr_n;
+	u64 i, pmcr_n;
+
+	/* get_pmcr_n_limit() can be different across CPUs, so pin */
+	pin_self_to_any_cpu();
 
 	TEST_REQUIRE(kvm_has_cap(KVM_CAP_ARM_PMU_V3));
 	TEST_REQUIRE(kvm_supports_vgic_v3());
@@ -638,6 +851,8 @@ int main(void)
 
 	for (i = pmcr_n + 1; i < ARMV8_PMU_MAX_COUNTERS; i++)
 		run_error_test(i);
+
+	run_overflow_test();
 
 	return 0;
 }

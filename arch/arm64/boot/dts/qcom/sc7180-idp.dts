@@ -21,7 +21,6 @@
 
 	aliases {
 		bluetooth0 = &bluetooth;
-		hsuart0 = &uart3;
 		serial0 = &uart8;
 		wifi0 = &wifi;
 	};
@@ -39,6 +38,7 @@
  *
  */
 
+/delete-node/ &gpu_zap_shader;
 /delete-node/ &hyp_mem;
 /delete-node/ &xbl_mem;
 /delete-node/ &aop_mem;
@@ -460,8 +460,8 @@
 
 &usb_1_qmpphy {
 	status = "okay";
-	vdda-phy-supply = <&vreg_l3c_1p2>;
-	vdda-pll-supply = <&vreg_l4a_0p8>;
+	vdda-phy-supply = <&vreg_l4a_0p8>;
+	vdda-pll-supply = <&vreg_l3c_1p2>;
 };
 
 &venus {

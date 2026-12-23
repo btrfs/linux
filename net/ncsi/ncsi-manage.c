@@ -211,7 +211,7 @@ struct ncsi_channel *ncsi_add_channel(struct ncsi_package *np, unsigned char id)
 	int index;
 	unsigned long flags;
 
-	nc = kzalloc(sizeof(*nc), GFP_ATOMIC);
+	nc = kzalloc_obj(*nc, GFP_ATOMIC);
 	if (!nc)
 		return NULL;
 
@@ -285,7 +285,7 @@ struct ncsi_package *ncsi_add_package(struct ncsi_dev_priv *ndp,
 	struct ncsi_package *np, *tmp;
 	unsigned long flags;
 
-	np = kzalloc(sizeof(*np), GFP_ATOMIC);
+	np = kzalloc_obj(*np, GFP_ATOMIC);
 	if (!np)
 		return NULL;
 
@@ -520,7 +520,7 @@ static void ncsi_suspend_channel(struct ncsi_dev_priv *ndp)
 			goto error;
 		ndp->channel_probe_id++;
 
-		if (ndp->channel_probe_id == ndp->channel_count) {
+		if (ndp->channel_probe_id >= ndp->channel_count) {
 			ndp->channel_probe_id = 0;
 			nd->state = ncsi_dev_state_suspend_dcnt;
 		}
@@ -640,7 +640,7 @@ static int set_one_vid(struct ncsi_dev_priv *ndp, struct ncsi_channel *nc,
 	unsigned long flags;
 	int i, index;
 	void *bitmap;
-	u16 vid;
+	u16 vid = 0;
 
 	if (list_empty(&ndp->vlan_vids))
 		return -1;
@@ -859,6 +859,8 @@ static bool ncsi_channel_is_tx(struct ncsi_dev_priv *ndp,
 	struct ncsi_channel_mode *ncm;
 	struct ncsi_channel *channel;
 	struct ncsi_package *np;
+	unsigned long flags;
+	bool is_tx = true;
 
 	/* Check if any other channel has Tx enabled; a channel may have already
 	 * been configured and removed from the channel queue.
@@ -868,30 +870,42 @@ static bool ncsi_channel_is_tx(struct ncsi_dev_priv *ndp,
 			continue;
 		NCSI_FOR_EACH_CHANNEL(np, channel) {
 			ncm = &channel->modes[NCSI_MODE_TX_ENABLE];
-			if (ncm->enable)
-				return false;
+			if (ncm->enable) {
+				is_tx = false;
+				goto out;
+			}
 		}
 	}
 
+	spin_lock_irqsave(&ndp->lock, flags);
+
 	/* This channel is the preferred channel and has link */
-	list_for_each_entry_rcu(channel, &ndp->channel_queue, link) {
+	list_for_each_entry(channel, &ndp->channel_queue, link) {
 		np = channel->package;
 		if (np->preferred_channel &&
 		    ncsi_channel_has_link(np->preferred_channel)) {
-			return np->preferred_channel == nc;
+			is_tx = np->preferred_channel == nc;
+			goto unlock;
 		}
 	}
 
 	/* This channel has link */
 	if (ncsi_channel_has_link(nc))
-		return true;
+		goto unlock;
 
-	list_for_each_entry_rcu(channel, &ndp->channel_queue, link)
-		if (ncsi_channel_has_link(channel))
-			return false;
+	/* Default to this channel if no queued channel has link. */
+	list_for_each_entry(channel, &ndp->channel_queue, link) {
+		if (ncsi_channel_has_link(channel)) {
+			is_tx = false;
+			break;
+		}
+	}
 
-	/* No other channel has link; default to this one */
-	return true;
+unlock:
+	spin_unlock_irqrestore(&ndp->lock, flags);
+
+out:
+	return is_tx;
 }
 
 /* Change the active Tx channel in a multi-channel setup */
@@ -1491,7 +1505,7 @@ static void ncsi_probe_channel(struct ncsi_dev_priv *ndp)
 			ndp->channel_probe_id++;
 		}
 
-		if (ndp->channel_probe_id == ndp->channel_count) {
+		if (ndp->channel_probe_id >= ndp->channel_count) {
 			ndp->channel_probe_id = 0;
 			nd->state = ncsi_dev_state_probe_dp;
 		}
@@ -1697,7 +1711,7 @@ int ncsi_vlan_rx_add_vid(struct net_device *dev, __be16 proto, u16 vid)
 		return -ENOSPC;
 	}
 
-	vlan = kzalloc(sizeof(*vlan), GFP_KERNEL);
+	vlan = kzalloc_obj(*vlan);
 	if (!vlan)
 		return -ENOMEM;
 
@@ -1737,7 +1751,7 @@ int ncsi_vlan_rx_kill_vid(struct net_device *dev, __be16 proto, u16 vid)
 			netdev_dbg(dev, "NCSI: vid %u found, removing\n", vid);
 			list_del_rcu(&vlan->list);
 			found = true;
-			kfree(vlan);
+			kfree_rcu(vlan, rcu_head);
 		}
 
 	if (!found) {
@@ -1767,7 +1781,7 @@ struct ncsi_dev *ncsi_register_dev(struct net_device *dev,
 		return nd;
 
 	/* Create NCSI device */
-	ndp = kzalloc(sizeof(*ndp), GFP_ATOMIC);
+	ndp = kzalloc_obj(*ndp, GFP_ATOMIC);
 	if (!ndp)
 		return NULL;
 

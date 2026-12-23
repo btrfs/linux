@@ -6,6 +6,8 @@
 #ifndef __IVPU_MMU_CONTEXT_H__
 #define __IVPU_MMU_CONTEXT_H__
 
+#include <linux/spinlock.h>
+
 #include <drm/drm_mm.h>
 
 struct ivpu_device;
@@ -23,7 +25,8 @@ struct ivpu_mmu_pgtable {
 };
 
 struct ivpu_mmu_context {
-	struct mutex lock; /* Protects: mm, pgtable, is_cd_valid */
+	struct mutex lock; /* Protects: pgtable allocation and mapping, is_cd_valid */
+	spinlock_t mm_lock; /* Protects: mm */
 	struct drm_mm mm;
 	struct ivpu_mmu_pgtable pgtable;
 	bool is_cd_valid;
@@ -41,8 +44,9 @@ int ivpu_mmu_context_insert_node(struct ivpu_mmu_context *ctx, const struct ivpu
 				 u64 size, struct drm_mm_node *node);
 void ivpu_mmu_context_remove_node(struct ivpu_mmu_context *ctx, struct drm_mm_node *node);
 
-int ivpu_mmu_context_map_sgt(struct ivpu_device *vdev, struct ivpu_mmu_context *ctx,
-			     u64 vpu_addr, struct sg_table *sgt, bool llc_coherent);
+int
+ivpu_mmu_context_map_sgt(struct ivpu_device *vdev, struct ivpu_mmu_context *ctx, u64 vpu_addr,
+			 struct sg_table *sgt, size_t bo_size, bool llc_coherent, bool read_only);
 void ivpu_mmu_context_unmap_sgt(struct ivpu_device *vdev, struct ivpu_mmu_context *ctx,
 				u64 vpu_addr, struct sg_table *sgt);
 int ivpu_mmu_context_set_pages_ro(struct ivpu_device *vdev, struct ivpu_mmu_context *ctx,

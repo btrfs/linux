@@ -414,7 +414,7 @@ static int qe_ic_init(struct platform_device *pdev)
 		return -ENODEV;
 	}
 
-	qe_ic = devm_kzalloc(dev, sizeof(*qe_ic), GFP_KERNEL);
+	qe_ic = devm_kzalloc_obj(dev, *qe_ic);
 	if (qe_ic == NULL)
 		return -ENOMEM;
 
@@ -466,6 +466,7 @@ static struct platform_driver qe_ic_driver =
 {
 	.driver	= {
 		.name		= "qe-ic",
+		.suppress_bind_attrs = true,
 		.of_match_table	= qe_ic_ids,
 	},
 	.probe	= qe_ic_init,
@@ -473,7 +474,6 @@ static struct platform_driver qe_ic_driver =
 
 static int __init qe_ic_of_init(void)
 {
-	platform_driver_register(&qe_ic_driver);
-	return 0;
+	return platform_driver_register(&qe_ic_driver);
 }
 subsys_initcall(qe_ic_of_init);

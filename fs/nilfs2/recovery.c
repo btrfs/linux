@@ -34,7 +34,7 @@ enum {
 
 /* work structure for recovery */
 struct nilfs_recovery_block {
-	ino_t ino;		/*
+	u64 ino;		/*
 				 * Inode number of the file that this block
 				 * belongs to
 				 */
@@ -208,7 +208,7 @@ nilfs_read_log_header(struct the_nilfs *nilfs, sector_t start_blocknr,
  * Return: 0 on success, or one of the following internal codes on failure:
  * * %NILFS_SEG_FAIL_MAGIC	    - Magic number mismatch.
  * * %NILFS_SEG_FAIL_SEQ	    - Sequence number mismatch.
- * * %NIFLS_SEG_FAIL_CONSISTENCY    - Block count out of range.
+ * * %NILFS_SEG_FAIL_CONSISTENCY    - Block count or summary size out of range.
  * * %NILFS_SEG_FAIL_IO		    - I/O error.
  * * %NILFS_SEG_FAIL_CHECKSUM_FULL  - Full log checksum verification failed.
  */
@@ -217,6 +217,7 @@ static int nilfs_validate_log(struct the_nilfs *nilfs, u64 seg_seq,
 			      struct nilfs_segment_summary *sum)
 {
 	unsigned long nblock;
+	unsigned int header_bytes, summary_bytes;
 	u32 crc;
 	int ret;
 
@@ -232,6 +233,19 @@ static int nilfs_validate_log(struct the_nilfs *nilfs, u64 seg_seq,
 	ret = NILFS_SEG_FAIL_CONSISTENCY;
 	if (unlikely(nblock == 0 || nblock > nilfs->ns_blocks_per_segment))
 		/* This limits the number of blocks read in the CRC check */
+		goto out;
+
+	/*
+	 * Validate header and summary sizes.  Allow the header size down to
+	 * the offset of the ss_cno field for the earlier format lacking it.
+	 */
+	header_bytes = le16_to_cpu(sum->ss_bytes);
+	summary_bytes = le32_to_cpu(sum->ss_sumbytes);
+	if (unlikely(header_bytes < offsetof(struct nilfs_segment_summary,
+					     ss_cno) ||
+		     header_bytes > nilfs->ns_blocksize ||
+		     summary_bytes < header_bytes ||
+		     summary_bytes > (u64)nblock << nilfs->ns_blocksize_bits))
 		goto out;
 
 	ret = NILFS_SEG_FAIL_IO;
@@ -322,6 +336,7 @@ static void nilfs_skip_summary_info(struct the_nilfs *nilfs,
  *
  * Return: 0 on success, or one of the following negative error codes on
  * failure:
+ * * %-EINVAL	- Invalid block counts in a file information entry.
  * * %-EIO	- I/O error.
  * * %-ENOMEM	- Insufficient memory available.
  */
@@ -333,7 +348,7 @@ static int nilfs_scan_dsync_log(struct the_nilfs *nilfs, sector_t start_blocknr,
 	unsigned int offset;
 	u32 nfinfo, sumbytes;
 	sector_t blocknr;
-	ino_t ino;
+	u64 ino;
 	int err = -EIO;
 
 	nfinfo = le32_to_cpu(sum->ss_nfinfo);
@@ -359,6 +374,10 @@ static int nilfs_scan_dsync_log(struct the_nilfs *nilfs, sector_t start_blocknr,
 		ino = le64_to_cpu(finfo->fi_ino);
 		nblocks = le32_to_cpu(finfo->fi_nblocks);
 		ndatablk = le32_to_cpu(finfo->fi_ndatablk);
+		if (ndatablk > nblocks) {
+			err = -EINVAL;
+			goto out;
+		}
 		nnodeblk = nblocks - ndatablk;
 
 		while (ndatablk-- > 0) {
@@ -370,7 +389,7 @@ static int nilfs_scan_dsync_log(struct the_nilfs *nilfs, sector_t start_blocknr,
 			if (unlikely(!binfo))
 				goto out;
 
-			rb = kmalloc(sizeof(*rb), GFP_NOFS);
+			rb = kmalloc_obj(*rb, GFP_NOFS);
 			if (unlikely(!rb)) {
 				err = -ENOMEM;
 				goto out;
@@ -414,7 +433,7 @@ struct nilfs_segment_entry {
 
 static int nilfs_segment_list_add(struct list_head *head, __u64 segnum)
 {
-	struct nilfs_segment_entry *ent = kmalloc(sizeof(*ent), GFP_NOFS);
+	struct nilfs_segment_entry *ent = kmalloc_obj(*ent, GFP_NOFS);
 
 	if (unlikely(!ent))
 		return -ENOMEM;
@@ -537,6 +556,23 @@ static int nilfs_recover_dsync_blocks(struct the_nilfs *nilfs,
 		if (IS_ERR(inode)) {
 			err = PTR_ERR(inode);
 			inode = NULL;
+			goto failed_inode;
+		}
+
+		/*
+		 * Regular files, directories, and symlinks are the only
+		 * inode types with data blocks and an initialized bmap;
+		 * a crafted image can reference some other inode type
+		 * here, whose i_bmap_data was never set up by
+		 * __nilfs_read_inode().
+		 */
+		if (!likely(S_ISREG(inode->i_mode) || S_ISDIR(inode->i_mode) ||
+			    S_ISLNK(inode->i_mode))) {
+			nilfs_warn(sb,
+				   "%s: invalid inode type (ino=%lu, mode=0%o)",
+				   __func__, (unsigned long)rb->ino,
+				   inode->i_mode);
+			err = -EINVAL;
 			goto failed_inode;
 		}
 
@@ -785,11 +821,11 @@ static void nilfs_abort_roll_forward(struct the_nilfs *nilfs)
  *
  * Return: 0 on success, or one of the following negative error codes on
  * failure:
+ * * %-EINTR		- Interrupted.
  * * %-EINVAL		- Inconsistent filesystem state.
  * * %-EIO		- I/O error.
  * * %-ENOMEM		- Insufficient memory available.
  * * %-ENOSPC		- No space left on device (only in a panic state).
- * * %-ERESTARTSYS	- Interrupted.
  */
 int nilfs_salvage_orphan_logs(struct the_nilfs *nilfs,
 			      struct super_block *sb,

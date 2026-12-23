@@ -62,6 +62,10 @@ struct hid_bpf_offset_write_range {
 	u32 end;
 };
 
+struct hid_bpf_ctx__safe_trusted {
+	struct hid_device *hid;
+};
+
 static int hid_bpf_ops_btf_struct_access(struct bpf_verifier_log *log,
 					   const struct bpf_reg_state *reg,
 					   int off, int size)
@@ -85,6 +89,8 @@ static int hid_bpf_ops_btf_struct_access(struct bpf_verifier_log *log,
 	const struct btf_type *t;
 	const char *cur = NULL;
 	int i;
+
+	BTF_TYPE_EMIT(struct hid_bpf_ctx__safe_trusted);
 
 	t = btf_type_by_id(reg->btf, reg->btf_id);
 
@@ -250,6 +256,11 @@ static void hid_bpf_unreg(void *kdata, struct bpf_link *link)
 
 	mutex_lock(&hdev->bpf.prog_list_lock);
 
+	if (!ops->hdev) {
+		mutex_unlock(&hdev->bpf.prog_list_lock);
+		return;
+	}
+
 	list_del_rcu(&ops->list);
 	synchronize_srcu(&hdev->bpf.srcu);
 	ops->hdev = NULL;
@@ -264,6 +275,23 @@ static void hid_bpf_unreg(void *kdata, struct bpf_link *link)
 		hid_bpf_reconnect(hdev);
 
 	hid_put_device(hdev);
+}
+
+/*
+ * What a program returns when the kernel cancels it, which ends the program
+ * early, for example at a loop that runs out of time. The program may have
+ * rewritten part of the buffer that hid-core goes on with after 0. So every
+ * member returns an error, and the operation that it was called for fails:
+ *
+ * ->hid_rdesc_fixup()		the device keeps its own report descriptor.
+ * ->hid_device_event()		the event is dropped.
+ * ->hid_hw_request()		the request is not sent to the device, and its
+ *				caller gets the error.
+ * ->hid_hw_output_report()	the same for the output report.
+ */
+static int hid_bpf_cancelled_retval(const struct bpf_prog *prog)
+{
+	return -ECANCELED;
 }
 
 static int __hid_bpf_device_event(struct hid_bpf_ctx *ctx, enum hid_report_type type, u64 source)
@@ -299,6 +327,7 @@ static struct bpf_struct_ops bpf_hid_bpf_ops = {
 	.verifier_ops = &hid_bpf_verifier_ops,
 	.init = hid_bpf_ops_init,
 	.check_member = hid_bpf_ops_check_member,
+	.cancelled_retval = hid_bpf_cancelled_retval,
 	.init_member = hid_bpf_ops_init_member,
 	.reg = hid_bpf_reg,
 	.unreg = hid_bpf_unreg,
@@ -310,13 +339,17 @@ static struct bpf_struct_ops bpf_hid_bpf_ops = {
 void __hid_bpf_ops_destroy_device(struct hid_device *hdev)
 {
 	struct hid_bpf_ops *e;
+	int count = 0;
 
-	rcu_read_lock();
-	list_for_each_entry_rcu(e, &hdev->bpf.prog_list, list) {
-		hid_put_device(hdev);
+	mutex_lock(&hdev->bpf.prog_list_lock);
+	list_for_each_entry(e, &hdev->bpf.prog_list, list) {
 		e->hdev = NULL;
+		count++;
 	}
-	rcu_read_unlock();
+	mutex_unlock(&hdev->bpf.prog_list_lock);
+
+	while (count--)
+		hid_put_device(hdev);
 }
 
 static int __init hid_bpf_struct_ops_init(void)

@@ -119,7 +119,7 @@ static inline void local_sid_destroy_all(void)
 
 static void *kvmppc_e500_id_table_alloc(struct kvmppc_vcpu_e500 *vcpu_e500)
 {
-	vcpu_e500->idt = kzalloc(sizeof(struct vcpu_id_table), GFP_KERNEL);
+	vcpu_e500->idt = kzalloc_obj(struct vcpu_id_table);
 	return vcpu_e500->idt;
 }
 
@@ -532,8 +532,11 @@ static int __init kvmppc_e500_init(void)
 			   ivor[max_ivor] + handler_len);
 
 	r = kvm_init(sizeof(struct kvmppc_vcpu_e500), 0, THIS_MODULE);
-	if (r)
+	if (r) {
+		free_pages(kvmppc_booke_handlers, VCPU_SIZE_ORDER);
 		goto err_out;
+	}
+
 	kvm_ops_e500.owner = THIS_MODULE;
 	kvmppc_pr_ops = &kvm_ops_e500;
 

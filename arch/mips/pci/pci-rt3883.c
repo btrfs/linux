@@ -214,6 +214,7 @@ static int rt3883_pci_irq_init(struct device *dev,
 					 rpc);
 	if (!rpc->irq_domain) {
 		dev_err(dev, "unable to add IRQ domain\n");
+		irq_dispose_mapping(irq);
 		return -ENODEV;
 	}
 
@@ -410,7 +411,7 @@ static int rt3883_pci_probe(struct platform_device *pdev)
 	int err;
 	int mode;
 
-	rpc = devm_kzalloc(dev, sizeof(*rpc), GFP_KERNEL);
+	rpc = devm_kzalloc_obj(dev, *rpc);
 	if (!rpc)
 		return -ENOMEM;
 
@@ -569,6 +570,7 @@ static struct platform_driver rt3883_pci_driver = {
 	.probe = rt3883_pci_probe,
 	.driver = {
 		.name = "rt3883-pci",
+		.suppress_bind_attrs = true,
 		.of_match_table = of_match_ptr(rt3883_pci_ids),
 	},
 };

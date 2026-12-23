@@ -61,8 +61,6 @@ source "drivers/macintosh/Kconfig"
 
 source "drivers/net/Kconfig"
 
-source "drivers/isdn/Kconfig"
-
 # input before char - char/joystick depends on it. As does USB.
 
 source "drivers/input/Kconfig"
@@ -145,6 +143,8 @@ source "drivers/uio/Kconfig"
 
 source "drivers/vfio/Kconfig"
 
+source "drivers/attestation/Kconfig"
+
 source "drivers/virt/Kconfig"
 
 source "drivers/virtio/Kconfig"
@@ -160,6 +160,8 @@ source "drivers/xen/Kconfig"
 source "drivers/greybus/Kconfig"
 
 source "drivers/comedi/Kconfig"
+
+source "drivers/gpib/Kconfig"
 
 source "drivers/staging/Kconfig"
 
@@ -250,5 +252,7 @@ source "drivers/peci/Kconfig"
 source "drivers/hte/Kconfig"
 
 source "drivers/cdx/Kconfig"
+
+source "drivers/resctrl/Kconfig"
 
 endmenu

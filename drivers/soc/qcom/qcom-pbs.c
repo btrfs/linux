@@ -75,6 +75,7 @@ static int qcom_pbs_wait_for_ack(struct pbs_dev *pbs, u8 bit_pos)
 int qcom_pbs_trigger_event(struct pbs_dev *pbs, u8 bitmap)
 {
 	unsigned int val;
+	int cleanup_ret;
 	u16 bit_pos;
 	int ret;
 
@@ -128,7 +129,11 @@ int qcom_pbs_trigger_event(struct pbs_dev *pbs, u8 bitmap)
 	}
 
 	/* Clear all the requested bitmap */
-	return regmap_update_bits(pbs->regmap, pbs->base + PBS_CLIENT_SCRATCH1, bitmap, 0);
+	cleanup_ret = regmap_update_bits(pbs->regmap,
+					 pbs->base + PBS_CLIENT_SCRATCH1,
+					 bitmap, 0);
+
+	return ret < 0 ? ret : cleanup_ret;
 }
 EXPORT_SYMBOL_GPL(qcom_pbs_trigger_event);
 
@@ -173,6 +178,8 @@ struct pbs_dev *get_pbs_client_device(struct device *dev)
 		return ERR_PTR(-EINVAL);
 	}
 
+	platform_device_put(pdev);
+
 	return pbs;
 }
 EXPORT_SYMBOL_GPL(get_pbs_client_device);
@@ -183,7 +190,7 @@ static int qcom_pbs_probe(struct platform_device *pdev)
 	u32 val;
 	int ret;
 
-	pbs = devm_kzalloc(&pdev->dev, sizeof(*pbs), GFP_KERNEL);
+	pbs = devm_kzalloc_obj(&pdev->dev, *pbs);
 	if (!pbs)
 		return -ENOMEM;
 

@@ -547,11 +547,8 @@ static int ht16k33_keypad_probe(struct i2c_client *client,
 					ht16k33_keypad_irq_thread,
 					IRQF_TRIGGER_HIGH | IRQF_ONESHOT,
 					DRIVER_NAME, keypad);
-	if (err) {
-		dev_err(dev, "irq request failed %d, error %d\n", client->irq,
-			err);
+	if (err)
 		return err;
-	}
 
 	ht16k33_keypad_stop(keypad->dev);
 
@@ -666,7 +663,7 @@ static int ht16k33_probe(struct i2c_client *client)
 		return -EIO;
 	}
 
-	priv = devm_kzalloc(dev, sizeof(*priv), GFP_KERNEL);
+	priv = devm_kzalloc_obj(dev, *priv);
 	if (!priv)
 		return -ENOMEM;
 
@@ -745,9 +742,9 @@ static void ht16k33_remove(struct i2c_client *client)
 }
 
 static const struct i2c_device_id ht16k33_i2c_match[] = {
-	{ "3108", DISP_QUAD_7SEG },
-	{ "3130", DISP_QUAD_14SEG },
-	{ "ht16k33", DISP_MATRIX },
+	{ .name = "3108", .driver_data = DISP_QUAD_7SEG },
+	{ .name = "3130", .driver_data = DISP_QUAD_14SEG },
+	{ .name = "ht16k33", .driver_data = DISP_MATRIX },
 	{ }
 };
 MODULE_DEVICE_TABLE(i2c, ht16k33_i2c_match);

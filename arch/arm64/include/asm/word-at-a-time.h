@@ -7,9 +7,8 @@
 
 #include <linux/uaccess.h>
 
-#ifndef __AARCH64EB__
-
 #include <linux/bitops.h>
+#include <linux/instrumented.h>
 #include <linux/wordpart.h>
 
 struct word_at_a_time {
@@ -36,10 +35,6 @@ static inline unsigned long zero_bytemask(unsigned long bits)
 	return bits >> 7;
 }
 
-#else	/* __AARCH64EB__ */
-#include <asm-generic/word-at-a-time.h>
-#endif
-
 /*
  * Load an unaligned word from kernel space.
  *
@@ -50,6 +45,9 @@ static inline unsigned long zero_bytemask(unsigned long bits)
 static inline unsigned long load_unaligned_zeropad(const void *addr)
 {
 	unsigned long ret;
+
+	/* Check only the first byte, the rest may lie past the object */
+	instrument_read(addr, 1);
 
 	__mte_enable_tco_async();
 

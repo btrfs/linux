@@ -33,6 +33,9 @@ is actively working on adding a BPF backend compiler as well, but are still
 missing some features such as BTF type tags which are necessary for using
 kptrs.
 
+Schedulers that use BPF arena (address space 1) need clang 22 or newer. See
+the [troubleshooting entry](#bpf-arena-schedulers-require-clang-22).
+
 2. pahole >= 1.25
 
 You may need pahole in order to generate BTF from DWARF.
@@ -58,15 +61,8 @@ CONFIG_SCHED_CLASS_EXT=y
 CONFIG_BPF_SYSCALL=y
 CONFIG_BPF_JIT=y
 CONFIG_DEBUG_INFO_BTF=y
-```
-
-It's also recommended that you also include the following Kconfig options:
-
-```
 CONFIG_BPF_JIT_ALWAYS_ON=y
 CONFIG_BPF_JIT_DEFAULT_ON=y
-CONFIG_PAHOLE_HAS_SPLIT_BTF=y
-CONFIG_PAHOLE_HAS_BTF_TAG=y
 ```
 
 There is a `Kconfig` file in this directory whose contents you can append to
@@ -175,9 +171,9 @@ well on single-socket systems with a unified L3 cache.
 
 Another simple, yet slightly more complex scheduler that provides an example of
 a basic weighted FIFO queuing policy. It also provides examples of some common
-useful BPF features, such as sleepable per-task storage allocation in the
-`ops.prep_enable()` callback, and using the `BPF_MAP_TYPE_QUEUE` map type to
-enqueue tasks. It also illustrates how core-sched support could be implemented.
+useful BPF features, such as arena-backed doubly-linked lists threaded through
+per-task context and `bpf_res_spin_lock` for per-queue synchronization. It also
+illustrates how core-sched support could be implemented.
 
 ## scx_central
 
@@ -252,6 +248,32 @@ const struct scx_exit_info *ei)
 In order to resolve this, please follow the steps above in
 [Getting a vmlinux.h file](#getting-a-vmlinuxh-file) in order to ensure your
 schedulers are using a vmlinux.h file that includes the requisite types.
+
+## Load Failures
+
+### BPF arena schedulers require clang 22
+
+Schedulers that use BPF arena (address space 1), such as `scx_qmap`, need
+clang 22 or newer. With older compilers the program may be rejected by the
+verifier, for example:
+
+```
+libbpf: prog 'qmap_dequeue': BPF program load failed: -EACCES
+...
+R7 invalid mem access 'scalar'
+...
+libbpf: failed to load object 'scx_qmap'
+```
+
+The register number varies with the program. Clang older than 22 does not
+insert `addr_space_cast` around inlined memory intrinsics (`llvm.memset()`,
+`llvm.memcpy()`, ...) on arena pointers, so the verifier sees a plain scalar
+being dereferenced. This was fixed in LLVM 22 ("[BPF] Handle certain mem
+intrinsic functions with addr-space arguments"):
+https://github.com/llvm/llvm-project/commit/94f290fffd80bd7c7d65db1df78cdacab633aab4
+
+Rebuild the scheduler with a sufficiently new clang; run `make clean` in this
+directory first if the object files were built with an older compiler.
 
 ## Misc
 

@@ -96,6 +96,7 @@ static const struct regs *gsi_regs(struct gsi *gsi)
 	case IPA_VERSION_3_5_1:
 		return &gsi_regs_v3_5_1;
 
+	case IPA_VERSION_4_1:
 	case IPA_VERSION_4_2:
 		return &gsi_regs_v4_0;
 
@@ -110,6 +111,7 @@ static const struct regs *gsi_regs(struct gsi *gsi)
 		return &gsi_regs_v4_11;
 
 	case IPA_VERSION_5_0:
+	case IPA_VERSION_5_2:
 	case IPA_VERSION_5_5:
 		return &gsi_regs_v5_0;
 

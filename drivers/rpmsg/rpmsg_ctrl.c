@@ -141,7 +141,7 @@ static int rpmsg_ctrldev_probe(struct rpmsg_device *rpdev)
 	struct device *dev;
 	int ret;
 
-	ctrldev = kzalloc(sizeof(*ctrldev), GFP_KERNEL);
+	ctrldev = kzalloc_obj(*ctrldev);
 	if (!ctrldev)
 		return -ENOMEM;
 
@@ -210,6 +210,7 @@ static struct rpmsg_driver rpmsg_ctrldev_driver = {
 	.remove = rpmsg_ctrldev_remove,
 	.drv = {
 		.name = "rpmsg_ctrl",
+		.support_driver_override = true,
 	},
 };
 

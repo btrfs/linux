@@ -1,9 +1,10 @@
 // SPDX-License-Identifier: GPL-2.0 OR BSD-3-Clause
 /*
- * Copyright (C) 2024-2025 Intel Corporation
+ * Copyright (C) 2024-2026 Intel Corporation
  */
 
 #include "mld.h"
+#include "tx.h"
 
 #include "fw/api/alive.h"
 #include "fw/api/scan.h"
@@ -45,6 +46,9 @@ static int iwl_mld_send_rss_cfg_cmd(struct iwl_mld *mld)
 	};
 
 	lockdep_assert_wiphy(mld->wiphy);
+
+	if (mld->trans->info.num_rxqs == 1)
+		return 0;
 
 	/* Do not direct RSS traffic to Q 0 which is our fallback queue */
 	for (int i = 0; i < ARRAY_SIZE(cmd.indirection_table); i++)
@@ -108,12 +112,9 @@ static bool iwl_alive_fn(struct iwl_notif_wait_data *notif_wait,
 			 struct iwl_rx_packet *pkt, void *data)
 {
 	unsigned int pkt_len = iwl_rx_packet_payload_len(pkt);
-	unsigned int expected_sz;
 	struct iwl_mld *mld =
 		container_of(notif_wait, struct iwl_mld, notif_wait);
 	struct iwl_trans *trans = mld->trans;
-	u32 version = iwl_fw_lookup_notif_ver(mld->fw, LEGACY_GROUP,
-					      UCODE_ALIVE_NTFY, 0);
 	struct iwl_mld_alive_data *alive_data = data;
 	struct iwl_alive_ntf *palive;
 	struct iwl_umac_alive *umac;
@@ -123,19 +124,7 @@ static bool iwl_alive_fn(struct iwl_notif_wait_data *notif_wait,
 	u32 umac_error_table;
 	u16 status;
 
-	switch (version) {
-	case 6:
-	case 7:
-		expected_sz = sizeof(struct iwl_alive_ntf_v6);
-		break;
-	case 8:
-		expected_sz = sizeof(struct iwl_alive_ntf);
-		break;
-	default:
-		return false;
-	}
-
-	if (pkt_len != expected_sz)
+	if (pkt_len != sizeof(*palive))
 		return false;
 
 	palive = (void *)pkt->data;
@@ -168,11 +157,7 @@ static bool iwl_alive_fn(struct iwl_notif_wait_data *notif_wait,
 	umac_error_table = le32_to_cpu(umac->dbg_ptrs.error_info_addr) &
 		~FW_ADDR_CACHE_CONTROL;
 
-	if (umac_error_table >= trans->mac_cfg->base->min_umac_error_event_table)
-		iwl_fw_umac_set_alive_err_table(trans, umac_error_table);
-	else
-		IWL_ERR(mld, "Not valid error log pointer 0x%08X\n",
-			umac_error_table);
+	iwl_fw_umac_set_alive_err_table(trans, umac_error_table);
 
 	alive_data->valid = status == IWL_ALIVE_STATUS_OK;
 
@@ -188,13 +173,11 @@ static bool iwl_alive_fn(struct iwl_notif_wait_data *notif_wait,
 		     le32_to_cpu(umac->umac_major),
 		     le32_to_cpu(umac->umac_minor));
 
-	if (version >= 7)
-		IWL_DEBUG_FW(mld, "FW alive flags 0x%x\n",
-			     le16_to_cpu(palive->flags));
+	IWL_DEBUG_FW(mld, "FW alive flags 0x%x\n",
+		     le16_to_cpu(palive->flags));
 
-	if (version >= 8)
-		IWL_DEBUG_FW(mld, "platform_id 0x%llx\n",
-			     le64_to_cpu(palive->platform_id));
+	IWL_DEBUG_FW(mld, "platform_id 0x%llx\n",
+		     le64_to_cpu(palive->platform_id));
 
 	iwl_fwrt_update_fw_versions(&mld->fwrt, lmac1, umac);
 
@@ -212,11 +195,11 @@ static void iwl_mld_print_alive_notif_timeout(struct iwl_mld *mld)
 
 	IWL_ERR(mld,
 		"SecBoot CPU1 Status: 0x%x, CPU2 Status: 0x%x\n",
-		iwl_read_umac_prph(trans, UMAG_SB_CPU_1_STATUS),
-		iwl_read_umac_prph(trans,
-				   UMAG_SB_CPU_2_STATUS));
+		iwl_trans_read_umac_prph(trans, UMAG_SB_CPU_1_STATUS),
+		iwl_trans_read_umac_prph(trans,
+					 UMAG_SB_CPU_2_STATUS));
 #define IWL_FW_PRINT_REG_INFO(reg_name) \
-	IWL_ERR(mld, #reg_name ": 0x%x\n", iwl_read_umac_prph(trans, reg_name))
+	IWL_ERR(mld, #reg_name ": 0x%x\n", iwl_trans_read_umac_prph(trans, reg_name))
 
 	IWL_FW_PRINT_REG_INFO(WFPM_LMAC1_PD_NOTIFICATION);
 
@@ -349,6 +332,10 @@ int iwl_mld_load_fw(struct iwl_mld *mld)
 	if (ret)
 		goto err;
 
+	ret = iwl_mld_init_mcc(mld);
+	if (ret)
+		goto err;
+
 	mld->fw_status.running = true;
 
 	return 0;
@@ -360,6 +347,8 @@ err:
 void iwl_mld_stop_fw(struct iwl_mld *mld)
 {
 	lockdep_assert_wiphy(mld->wiphy);
+
+	iwl_mld_tx_gp2_stop(mld);
 
 	iwl_abort_notification_waits(&mld->notif_wait);
 
@@ -402,8 +391,10 @@ void iwl_mld_send_recovery_cmd(struct iwl_mld *mld, u32 flags)
 
 	if (flags & ERROR_RECOVERY_UPDATE_DB) {
 		/* no buf was allocated upon NIC error */
-		if (!mld->error_recovery_buf)
+		if (!mld->error_recovery_buf) {
+			IWL_ERR(mld, "Recovering without recovery buffer. Expect bugs\n");
 			return;
+		}
 
 		cmd.data[1] = mld->error_recovery_buf;
 		cmd.len[1] =  error_log_size;
@@ -449,6 +440,54 @@ out:
 	iwl_free_resp(&cmd);
 }
 
+static int iwl_mld_configure_rxq(struct iwl_mld *mld)
+{
+	int i, num_queues, ret;
+	struct iwl_rfh_queue_config *cmd;
+	struct iwl_host_cmd hcmd = {
+		.id = WIDE_ID(DATA_PATH_GROUP, RFH_QUEUE_CONFIG_CMD),
+		.dataflags[0] = IWL_HCMD_DFL_NOCOPY,
+	};
+
+	/* skip the default queue */
+	num_queues = mld->trans->info.num_rxqs - 1;
+
+	cmd = kzalloc_flex(*cmd, data, num_queues);
+	if (!cmd)
+		return -ENOMEM;
+
+	cmd->num_queues = num_queues;
+	cmd->en_split_rb = mld->trans->info.rx_split_rb;
+
+	for (i = 0; i < num_queues; i++) {
+		struct iwl_trans_rxq_dma_data data;
+
+		cmd->data[i].q_num = i + 1;
+		ret = iwl_trans_get_rxq_dma_data(mld->trans, i + 1, &data);
+		if (ret)
+			goto out;
+
+		cmd->data[i].fr_bd_cb = cpu_to_le64(data.fr_bd_cb);
+		cmd->data[i].urbd_stts_wrptr =
+			cpu_to_le64(data.urbd_stts_wrptr);
+		cmd->data[i].ur_bd_cb = cpu_to_le64(data.ur_bd_cb);
+		cmd->data[i].fr_bd_wid = cpu_to_le32(data.fr_bd_wid);
+	}
+
+	hcmd.data[0] = cmd;
+	hcmd.len[0] = struct_size(cmd, data, num_queues);
+
+	ret = iwl_mld_send_cmd(mld, &hcmd);
+
+out:
+	kfree(cmd);
+
+	if (ret)
+		IWL_ERR(mld, "Failed to configure RX queues: %d\n", ret);
+
+	return ret;
+}
+
 static int iwl_mld_config_fw(struct iwl_mld *mld)
 {
 	int ret;
@@ -483,7 +522,7 @@ static int iwl_mld_config_fw(struct iwl_mld *mld)
 		return ret;
 #endif
 
-	ret = iwl_configure_rxq(&mld->fwrt);
+	ret = iwl_mld_configure_rxq(mld);
 	if (ret)
 		return ret;
 
@@ -519,7 +558,7 @@ static int iwl_mld_config_fw(struct iwl_mld *mld)
 		return ret;
 
 	iwl_mld_init_tas(mld);
-	iwl_mld_init_uats(mld);
+	iwl_mld_init_ap_type_tables(mld);
 
 	return 0;
 }
@@ -542,9 +581,7 @@ int iwl_mld_start_fw(struct iwl_mld *mld)
 	if (ret)
 		goto error;
 
-	ret = iwl_mld_init_mcc(mld);
-	if (ret)
-		goto error;
+	iwl_mld_tx_gp2_start(mld);
 
 	return 0;
 

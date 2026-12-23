@@ -28,27 +28,28 @@ int rocket_core_init(struct rocket_core *core)
 	if (err)
 		return dev_err_probe(dev, err, "failed to get resets for core %d\n", core->index);
 
+	core->clks[ROCKET_CLK_ACLK].id = "aclk";
+	core->clks[ROCKET_CLK_HCLK].id = "hclk";
+	core->clks[ROCKET_CLK_NPU].id = "npu";
+	core->clks[ROCKET_CLK_PCLK].id = "pclk";
 	err = devm_clk_bulk_get(dev, ARRAY_SIZE(core->clks), core->clks);
 	if (err)
 		return dev_err_probe(dev, err, "failed to get clocks for core %d\n", core->index);
 
 	core->pc_iomem = devm_platform_ioremap_resource_byname(pdev, "pc");
-	if (IS_ERR(core->pc_iomem)) {
-		dev_err(dev, "couldn't find PC registers %ld\n", PTR_ERR(core->pc_iomem));
-		return PTR_ERR(core->pc_iomem);
-	}
+	if (IS_ERR(core->pc_iomem))
+		return dev_err_probe(dev, PTR_ERR(core->pc_iomem),
+				     "couldn't find PC registers\n");
 
 	core->cna_iomem = devm_platform_ioremap_resource_byname(pdev, "cna");
-	if (IS_ERR(core->cna_iomem)) {
-		dev_err(dev, "couldn't find CNA registers %ld\n", PTR_ERR(core->cna_iomem));
-		return PTR_ERR(core->cna_iomem);
-	}
+	if (IS_ERR(core->cna_iomem))
+		return dev_err_probe(dev, PTR_ERR(core->cna_iomem),
+				     "couldn't find CNA registers\n");
 
 	core->core_iomem = devm_platform_ioremap_resource_byname(pdev, "core");
-	if (IS_ERR(core->core_iomem)) {
-		dev_err(dev, "couldn't find CORE registers %ld\n", PTR_ERR(core->core_iomem));
-		return PTR_ERR(core->core_iomem);
-	}
+	if (IS_ERR(core->core_iomem))
+		return dev_err_probe(dev, PTR_ERR(core->core_iomem),
+				     "couldn't find CORE registers\n");
 
 	dma_set_max_seg_size(dev, UINT_MAX);
 
@@ -59,8 +60,11 @@ int rocket_core_init(struct rocket_core *core)
 	core->iommu_group = iommu_group_get(dev);
 
 	err = rocket_job_init(core);
-	if (err)
+	if (err) {
+		iommu_group_put(core->iommu_group);
+		core->iommu_group = NULL;
 		return err;
+	}
 
 	pm_runtime_use_autosuspend(dev);
 
@@ -76,7 +80,7 @@ int rocket_core_init(struct rocket_core *core)
 
 	err = pm_runtime_resume_and_get(dev);
 	if (err) {
-		rocket_job_fini(core);
+		rocket_core_fini(core);
 		return err;
 	}
 

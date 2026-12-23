@@ -12,6 +12,7 @@
 #include <linux/string.h>
 #include <linux/kernel.h>
 #include <linux/sched.h>
+#include <linux/fs_struct.h>
 #include <linux/fs_context.h>
 #include <linux/fs_parser.h>
 #include <linux/nls.h>
@@ -32,8 +33,8 @@ static const struct fs_parameter_spec hfs_param_spec[] = {
 	fsparam_string	("creator",	opt_creator),
 	fsparam_string	("type",	opt_type),
 	fsparam_u32oct	("umask",	opt_umask),
-	fsparam_u32	("uid",		opt_uid),
-	fsparam_u32	("gid",		opt_gid),
+	fsparam_uid	("uid",		opt_uid),
+	fsparam_gid	("gid",		opt_gid),
 	fsparam_u32	("part",	opt_part),
 	fsparam_u32	("session",	opt_session),
 	fsparam_string	("nls",		opt_nls),

@@ -1179,9 +1179,7 @@ static int smsc9420_alloc_tx_ring(struct smsc9420_pdata *pd)
 
 	BUG_ON(!pd->tx_ring);
 
-	pd->tx_buffers = kmalloc_array(TX_RING_SIZE,
-				       sizeof(struct smsc9420_ring_info),
-				       GFP_KERNEL);
+	pd->tx_buffers = kmalloc_objs(struct smsc9420_ring_info, TX_RING_SIZE);
 	if (!pd->tx_buffers)
 		return -ENOMEM;
 
@@ -1212,9 +1210,7 @@ static int smsc9420_alloc_rx_ring(struct smsc9420_pdata *pd)
 
 	BUG_ON(!pd->rx_ring);
 
-	pd->rx_buffers = kmalloc_array(RX_RING_SIZE,
-				       sizeof(struct smsc9420_ring_info),
-				       GFP_KERNEL);
+	pd->rx_buffers = kmalloc_objs(struct smsc9420_ring_info, RX_RING_SIZE);
 	if (pd->rx_buffers == NULL)
 		goto out;
 
@@ -1587,6 +1583,9 @@ smsc9420_probe(struct pci_dev *pdev, const struct pci_device_id *id)
 
 	netif_napi_add(dev, &pd->napi, smsc9420_rx_poll);
 
+	spin_lock_init(&pd->int_lock);
+	spin_lock_init(&pd->phy_lock);
+
 	result = register_netdev(dev);
 	if (result) {
 		netif_warn(pd, probe, pd->dev, "error %i registering device\n",
@@ -1595,9 +1594,6 @@ smsc9420_probe(struct pci_dev *pdev, const struct pci_device_id *id)
 	}
 
 	pci_set_drvdata(pdev, dev);
-
-	spin_lock_init(&pd->int_lock);
-	spin_lock_init(&pd->phy_lock);
 
 	dev_info(&dev->dev, "MAC Address: %pM\n", dev->dev_addr);
 

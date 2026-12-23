@@ -333,6 +333,7 @@ static bool smc_ib_check_link_gid(u8 gid[SMC_GID_SIZE], bool smcrv2,
 static void smc_ib_gid_check(struct smc_ib_device *smcibdev, u8 ibport)
 {
 	struct smc_link_group *lgr;
+	bool stale_gid = false;
 	int i;
 
 	spin_lock_bh(&smc_lgr_list.lock);
@@ -348,11 +349,16 @@ static void smc_ib_gid_check(struct smc_ib_device *smcibdev, u8 ibport)
 				continue;
 			if (!smc_ib_check_link_gid(lgr->lnk[i].gid,
 						   lgr->smc_version == SMC_V2,
-						   smcibdev, ibport))
-				smcr_port_err(smcibdev, ibport);
+						   smcibdev, ibport)) {
+				stale_gid = true;
+				goto out;
+			}
 		}
 	}
+out:
 	spin_unlock_bh(&smc_lgr_list.lock);
+	if (stale_gid)
+		smcr_port_err(smcibdev, ibport);
 }
 
 static int smc_ib_remember_port_attr(struct smc_ib_device *smcibdev, u8 ibport)
@@ -669,11 +675,6 @@ int smc_ib_create_queue_pair(struct smc_link *lnk)
 		.recv_cq = lnk->smcibdev->roce_cq_recv,
 		.srq = NULL,
 		.cap = {
-				/* include unsolicited rdma_writes as well,
-				 * there are max. 2 RDMA_WRITE per 1 WR_SEND
-				 */
-			.max_send_wr = SMC_WR_BUF_CNT * 3,
-			.max_recv_wr = SMC_WR_BUF_CNT * 3,
 			.max_send_sge = SMC_IB_MAX_SEND_SGE,
 			.max_recv_sge = lnk->wr_rx_sge_cnt,
 			.max_inline_data = 0,
@@ -683,6 +684,11 @@ int smc_ib_create_queue_pair(struct smc_link *lnk)
 	};
 	int rc;
 
+	/* include unsolicited rdma_writes as well,
+	 * there are max. 2 RDMA_WRITE per 1 WR_SEND
+	 */
+	qp_attr.cap.max_send_wr = 3 * lnk->lgr->max_send_wr;
+	qp_attr.cap.max_recv_wr = lnk->lgr->max_recv_wr;
 	lnk->roce_qp = ib_create_qp(lnk->roce_pd, &qp_attr);
 	rc = PTR_ERR_OR_ZERO(lnk->roce_qp);
 	if (IS_ERR(lnk->roce_qp))
@@ -708,29 +714,36 @@ static int smc_ib_map_mr_sg(struct smc_buf_desc *buf_slot, u8 link_idx)
 			      buf_slot->sgt[link_idx].orig_nents,
 			      &offset, PAGE_SIZE);
 
-	return sg_num;
+	/* SMC protocol depends on mapping the whole SG list */
+	if (sg_num != buf_slot->sgt[link_idx].orig_nents)
+		return -EINVAL;
+
+	return 0;
 }
 
 /* Allocate a memory region and map the dma mapped SG list of buf_slot */
 int smc_ib_get_memory_region(struct ib_pd *pd, int access_flags,
 			     struct smc_buf_desc *buf_slot, u8 link_idx)
 {
+	int rc;
+
 	if (buf_slot->mr[link_idx])
 		return 0; /* already done */
 
 	buf_slot->mr[link_idx] =
 		ib_alloc_mr(pd, IB_MR_TYPE_MEM_REG, 1 << buf_slot->order);
 	if (IS_ERR(buf_slot->mr[link_idx])) {
-		int rc;
-
 		rc = PTR_ERR(buf_slot->mr[link_idx]);
 		buf_slot->mr[link_idx] = NULL;
 		return rc;
 	}
 
-	if (smc_ib_map_mr_sg(buf_slot, link_idx) !=
-			     buf_slot->sgt[link_idx].orig_nents)
-		return -EINVAL;
+	rc = smc_ib_map_mr_sg(buf_slot, link_idx);
+	if (rc) {
+		smc_ib_put_memory_region(buf_slot->mr[link_idx]);
+		buf_slot->mr[link_idx] = NULL;
+		return rc;
+	}
 
 	return 0;
 }
@@ -812,16 +825,20 @@ int smc_ib_buf_map_sg(struct smc_link *lnk,
 		      struct smc_buf_desc *buf_slot,
 		      enum dma_data_direction data_direction)
 {
+	struct scatterlist *sgl = buf_slot->sgt[lnk->link_idx].sgl;
+	int nents = buf_slot->sgt[lnk->link_idx].orig_nents;
 	int mapped_nents;
 
-	mapped_nents = ib_dma_map_sg(lnk->smcibdev->ibdev,
-				     buf_slot->sgt[lnk->link_idx].sgl,
-				     buf_slot->sgt[lnk->link_idx].orig_nents,
+	mapped_nents = ib_dma_map_sg(lnk->smcibdev->ibdev, sgl, nents,
 				     data_direction);
 	if (!mapped_nents)
 		return -ENOMEM;
-
-	return mapped_nents;
+	/* SMC protocol depends on mapping to one DMA address only */
+	if (mapped_nents != nents) {
+		smc_ib_buf_unmap_sg(lnk, buf_slot, data_direction);
+		return -EAGAIN;
+	}
+	return 0;
 }
 
 void smc_ib_buf_unmap_sg(struct smc_link *lnk,
@@ -944,7 +961,7 @@ static int smc_ib_add_dev(struct ib_device *ibdev)
 	if (ibdev->node_type != RDMA_NODE_IB_CA)
 		return -EOPNOTSUPP;
 
-	smcibdev = kzalloc(sizeof(*smcibdev), GFP_KERNEL);
+	smcibdev = kzalloc_obj(*smcibdev);
 	if (!smcibdev)
 		return -ENOMEM;
 

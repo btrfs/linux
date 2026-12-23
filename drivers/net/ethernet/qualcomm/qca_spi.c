@@ -801,8 +801,8 @@ qcaspi_netdev_tx_timeout(struct net_device *dev, unsigned int txqueue)
 {
 	struct qcaspi *qca = netdev_priv(dev);
 
-	netdev_info(qca->net_dev, "Transmit timeout at %ld, latency %ld\n",
-		    jiffies, jiffies - dev_trans_start(dev));
+	netdev_info(qca->net_dev, "Transmit timeout, latency %ld\n",
+		    jiffies - dev_trans_start(dev));
 	qca->net_dev->stats.tx_errors++;
 	/* Trigger tx queue flush and QCA7000 reset */
 	set_bit(SPI_RESET, &qca->flags);
@@ -879,9 +879,6 @@ qcaspi_netdev_setup(struct net_device *dev)
 	dev->max_mtu = QCAFRM_MAX_MTU;
 
 	qca = netdev_priv(dev);
-	memset(qca, 0, sizeof(struct qcaspi));
-
-	memset(&qca->txr, 0, sizeof(qca->txr));
 	qca->txr.count = QCASPI_TX_RING_MAX_LEN;
 }
 

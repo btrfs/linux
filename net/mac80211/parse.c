@@ -6,7 +6,7 @@
  * Copyright 2007	Johannes Berg <johannes@sipsolutions.net>
  * Copyright 2013-2014  Intel Mobile Communications GmbH
  * Copyright (C) 2015-2017	Intel Deutschland GmbH
- * Copyright (C) 2018-2024 Intel Corporation
+ * Copyright (C) 2018-2026 Intel Corporation
  *
  * element parsing for mac80211
  */
@@ -34,20 +34,30 @@
 #include "led.h"
 #include "wep.h"
 
+static const u8 empty_non_inheritance[] = {
+	WLAN_EID_EXTENSION, 1, WLAN_EID_EXT_NON_INHERITANCE,
+	/*
+	 * cfg80211_is_element_inherited() hardcodes elements that
+	 * cannot be inherited, so we just need an empty one to be
+	 * calling it at all.
+	 */
+};
+
+struct ieee80211_elem_defrag {
+	const struct element *elem;
+	/* container start/len */
+	const u8 *start;
+	size_t len;
+};
+
 struct ieee80211_elems_parse {
 	/* must be first for kfree to work */
 	struct ieee802_11_elems elems;
 
-	/* The basic Multi-Link element in the original elements */
-	const struct element *ml_basic_elem;
+	struct ieee80211_elem_defrag ml_reconf, ml_epcs, ml_basic;
+	struct ieee80211_elem_defrag uhr_param_upd;
 
-	/* The reconfiguration Multi-Link element in the original elements */
-	const struct element *ml_reconf_elem;
-
-	/* The EPCS Multi-Link element in the original elements */
-	const struct element *ml_epcs_elem;
-
-	bool multi_link_inner;
+	bool inside_multilink;
 	bool skip_vendor;
 
 	/*
@@ -58,6 +68,12 @@ struct ieee80211_elems_parse {
 	u8 *scratch_pos;
 	u8 scratch[] __counted_by(scratch_len);
 };
+
+static void ieee80211_update_unr_ap_mode(struct ieee802_11_elems *elems,
+					 enum ieee80211_conn_mode mode)
+{
+	elems->unrestricted_ap_mode = max(mode, elems->unrestricted_ap_mode);
+}
 
 static void
 ieee80211_parse_extension_element(u32 *crc,
@@ -84,6 +100,7 @@ ieee80211_parse_extension_element(u32 *crc,
 			elems->mu_edca_param_set = data;
 		break;
 	case WLAN_EID_EXT_HE_CAPABILITY:
+		ieee80211_update_unr_ap_mode(elems, IEEE80211_CONN_MODE_HE);
 		if (params->mode < IEEE80211_CONN_MODE_HE)
 			break;
 		if (ieee80211_he_capa_size_ok(data, len)) {
@@ -92,6 +109,7 @@ ieee80211_parse_extension_element(u32 *crc,
 		}
 		break;
 	case WLAN_EID_EXT_HE_OPERATION:
+		ieee80211_update_unr_ap_mode(elems, IEEE80211_CONN_MODE_HE);
 		if (params->mode < IEEE80211_CONN_MODE_HE)
 			break;
 		calc_crc = true;
@@ -127,6 +145,7 @@ ieee80211_parse_extension_element(u32 *crc,
 			elems->he_6ghz_capa = data;
 		break;
 	case WLAN_EID_EXT_EHT_CAPABILITY:
+		ieee80211_update_unr_ap_mode(elems, IEEE80211_CONN_MODE_EHT);
 		if (params->mode < IEEE80211_CONN_MODE_EHT)
 			break;
 		if (ieee80211_eht_capa_size_ok(elems->he_cap,
@@ -137,6 +156,7 @@ ieee80211_parse_extension_element(u32 *crc,
 		}
 		break;
 	case WLAN_EID_EXT_EHT_OPERATION:
+		ieee80211_update_unr_ap_mode(elems, IEEE80211_CONN_MODE_EHT);
 		if (params->mode < IEEE80211_CONN_MODE_EHT)
 			break;
 		if (ieee80211_eht_oper_size_ok(data, len))
@@ -155,17 +175,24 @@ ieee80211_parse_extension_element(u32 *crc,
 			switch (le16_get_bits(mle->control,
 					      IEEE80211_ML_CONTROL_TYPE)) {
 			case IEEE80211_ML_CONTROL_TYPE_BASIC:
-				if (elems_parse->multi_link_inner) {
+				if (elems_parse->inside_multilink) {
 					elems->parse_error |=
 						IEEE80211_PARSE_ERR_DUP_NEST_ML_BASIC;
 					break;
 				}
+				elems_parse->ml_basic.elem = elem;
+				elems_parse->ml_basic.start = params->start;
+				elems_parse->ml_basic.len = params->len;
 				break;
 			case IEEE80211_ML_CONTROL_TYPE_RECONF:
-				elems_parse->ml_reconf_elem = elem;
+				elems_parse->ml_reconf.elem = elem;
+				elems_parse->ml_reconf.start = params->start;
+				elems_parse->ml_reconf.len = params->len;
 				break;
 			case IEEE80211_ML_CONTROL_TYPE_PRIO_ACCESS:
-				elems_parse->ml_epcs_elem = elem;
+				elems_parse->ml_epcs.elem = elem;
+				elems_parse->ml_epcs.start = params->start;
+				elems_parse->ml_epcs.len = params->len;
 				break;
 			default:
 				break;
@@ -187,6 +214,52 @@ ieee80211_parse_extension_element(u32 *crc,
 		    elems->ttlm_num < ARRAY_SIZE(elems->ttlm)) {
 			elems->ttlm[elems->ttlm_num] = (void *)data;
 			elems->ttlm_num++;
+		}
+		break;
+	case WLAN_EID_EXT_CIP_CAPA:
+		if (len >= sizeof(*elems->cip_cap))
+			elems->cip_cap = data;
+		break;
+	case WLAN_EID_EXT_UHR_OPER:
+		ieee80211_update_unr_ap_mode(elems, IEEE80211_CONN_MODE_UHR);
+		if (params->mode < IEEE80211_CONN_MODE_UHR)
+			break;
+		calc_crc = true;
+		if (ieee80211_uhr_oper_size_ok(data, len)) {
+			elems->uhr_operation = data;
+			elems->uhr_operation_len = len;
+		}
+		break;
+	case WLAN_EID_EXT_UHR_CAPA:
+		ieee80211_update_unr_ap_mode(elems, IEEE80211_CONN_MODE_UHR);
+		if (params->mode < IEEE80211_CONN_MODE_UHR)
+			break;
+		calc_crc = true;
+		if (ieee80211_uhr_capa_size_ok(data, len, true)) {
+			elems->uhr_cap = data;
+			elems->uhr_cap_len = len;
+		}
+		break;
+	case WLAN_EID_EXT_UHR_PARAM_UPD:
+		if (params->mode < IEEE80211_CONN_MODE_UHR)
+			break;
+		calc_crc = true;
+		elems_parse->uhr_param_upd.elem = elem;
+		elems_parse->uhr_param_upd.start = params->start;
+		elems_parse->uhr_param_upd.len = params->len;
+		break;
+	case WLAN_EID_EXT_BSS_SMD_TRANS_PARAMS:
+		switch (params->action_frame) {
+		case IEEE80211_PARSE_ACTION_FRAME_ST_PREP_RESP:
+			if (ieee80211_smd_prep_resp_size_ok(data, len))
+				elems->smd_prep_resp = data;
+			break;
+		case IEEE80211_PARSE_ACTION_FRAME_ST_EXEC_RESP:
+			if (ieee80211_smd_exec_resp_size_ok(data, len))
+				elems->smd_exec_resp = data;
+			break;
+		default:
+			break;
 		}
 		break;
 	}
@@ -285,6 +358,28 @@ _ieee802_11_parse_elems_full(struct ieee80211_elems_parse_params *params,
 	u32 crc = params->crc;
 
 	bitmap_zero(seen_elems, 256);
+
+	switch (params->type) {
+	/* we don't need to parse assoc request, luckily (it's value 0) */
+	case IEEE80211_FTYPE_MGMT | IEEE80211_STYPE_ASSOC_REQ:
+	case IEEE80211_FTYPE_MGMT | IEEE80211_STYPE_REASSOC_REQ:
+	default:
+		WARN(1, "invalid frame type 0x%x for element parsing\n",
+		     params->type);
+		break;
+	case IEEE80211_FTYPE_MGMT | IEEE80211_STYPE_ASSOC_RESP:
+	case IEEE80211_FTYPE_MGMT | IEEE80211_STYPE_REASSOC_RESP:
+	case IEEE80211_FTYPE_MGMT | IEEE80211_STYPE_PROBE_REQ:
+	case IEEE80211_FTYPE_MGMT | IEEE80211_STYPE_PROBE_RESP:
+	case IEEE80211_FTYPE_MGMT | IEEE80211_STYPE_BEACON:
+	case IEEE80211_FTYPE_MGMT | IEEE80211_STYPE_ACTION:
+	case IEEE80211_FTYPE_EXT | IEEE80211_STYPE_S1G_BEACON:
+		break;
+	}
+
+	WARN(params->type != (IEEE80211_FTYPE_MGMT | IEEE80211_STYPE_ACTION) &&
+	     params->action_frame != IEEE80211_PARSE_ACTION_FRAME_UNSPECIFIED,
+	     "action frame type specified for non-action frame\n");
 
 	for_each_element(elem, params->start, params->len) {
 		const struct element *subelem;
@@ -393,12 +488,15 @@ _ieee802_11_parse_elems_full(struct ieee80211_elems_parse_params *params,
 					IEEE80211_PARSE_ERR_BAD_ELEM_SIZE;
 			break;
 		case WLAN_EID_TIM:
-			if (elen >= sizeof(struct ieee80211_tim_ie)) {
+			if ((params->mode == IEEE80211_CONN_MODE_S1G &&
+			     elen >= 2 /* control/PVB are optional */) ||
+			    elen >= sizeof(struct ieee80211_tim_ie)) {
 				elems->tim = (void *)pos;
 				elems->tim_len = elen;
-			} else
+			} else {
 				elem_parse_failed =
 					IEEE80211_PARSE_ERR_BAD_ELEM_SIZE;
+			}
 			break;
 		case WLAN_EID_VENDOR_SPECIFIC:
 			if (elems_parse->skip_vendor)
@@ -439,6 +537,8 @@ _ieee802_11_parse_elems_full(struct ieee80211_elems_parse_params *params,
 			elems->ext_supp_rates_len = elen;
 			break;
 		case WLAN_EID_HT_CAPABILITY:
+			ieee80211_update_unr_ap_mode(elems,
+						     IEEE80211_CONN_MODE_HT);
 			if (params->mode < IEEE80211_CONN_MODE_HT)
 				break;
 			if (elen >= sizeof(struct ieee80211_ht_cap))
@@ -448,6 +548,8 @@ _ieee802_11_parse_elems_full(struct ieee80211_elems_parse_params *params,
 					IEEE80211_PARSE_ERR_BAD_ELEM_SIZE;
 			break;
 		case WLAN_EID_HT_OPERATION:
+			ieee80211_update_unr_ap_mode(elems,
+						     IEEE80211_CONN_MODE_HT);
 			if (params->mode < IEEE80211_CONN_MODE_HT)
 				break;
 			if (elen >= sizeof(struct ieee80211_ht_operation))
@@ -457,6 +559,8 @@ _ieee802_11_parse_elems_full(struct ieee80211_elems_parse_params *params,
 					IEEE80211_PARSE_ERR_BAD_ELEM_SIZE;
 			break;
 		case WLAN_EID_VHT_CAPABILITY:
+			ieee80211_update_unr_ap_mode(elems,
+						     IEEE80211_CONN_MODE_VHT);
 			if (params->mode < IEEE80211_CONN_MODE_VHT)
 				break;
 			if (elen >= sizeof(struct ieee80211_vht_cap))
@@ -466,6 +570,8 @@ _ieee802_11_parse_elems_full(struct ieee80211_elems_parse_params *params,
 					IEEE80211_PARSE_ERR_BAD_ELEM_SIZE;
 			break;
 		case WLAN_EID_VHT_OPERATION:
+			ieee80211_update_unr_ap_mode(elems,
+						     IEEE80211_CONN_MODE_VHT);
 			if (params->mode < IEEE80211_CONN_MODE_VHT)
 				break;
 			if (elen >= sizeof(struct ieee80211_vht_operation)) {
@@ -509,16 +615,31 @@ _ieee802_11_parse_elems_full(struct ieee80211_elems_parse_params *params,
 				elems->awake_window = (void *)pos;
 			break;
 		case WLAN_EID_PREQ:
-			elems->preq = pos;
-			elems->preq_len = elen;
+			if (ieee80211_mesh_preq_size_ok(pos, elen)) {
+				elems->preq = pos;
+				elems->preq_len = elen;
+			} else {
+				elem_parse_failed =
+					IEEE80211_PARSE_ERR_BAD_ELEM_SIZE;
+			}
 			break;
 		case WLAN_EID_PREP:
-			elems->prep = pos;
-			elems->prep_len = elen;
+			if (ieee80211_mesh_prep_size_ok(pos, elen)) {
+				elems->prep = pos;
+				elems->prep_len = elen;
+			} else {
+				elem_parse_failed =
+					IEEE80211_PARSE_ERR_BAD_ELEM_SIZE;
+			}
 			break;
 		case WLAN_EID_PERR:
-			elems->perr = pos;
-			elems->perr_len = elen;
+			if (ieee80211_mesh_perr_size_ok(pos, elen)) {
+				elems->perr = pos;
+				elems->perr_len = elen;
+			} else {
+				elem_parse_failed =
+					IEEE80211_PARSE_ERR_BAD_ELEM_SIZE;
+			}
 			break;
 		case WLAN_EID_RANN:
 			if (elen >= sizeof(struct ieee80211_rann_ie))
@@ -566,7 +687,8 @@ _ieee802_11_parse_elems_full(struct ieee80211_elems_parse_params *params,
 			if (params->mode < IEEE80211_CONN_MODE_VHT)
 				break;
 
-			if (!params->action) {
+			if (params->type != (IEEE80211_FTYPE_MGMT |
+					     IEEE80211_STYPE_ACTION)) {
 				elem_parse_failed =
 					IEEE80211_PARSE_ERR_UNEXPECTED_ELEM;
 				break;
@@ -582,7 +704,8 @@ _ieee802_11_parse_elems_full(struct ieee80211_elems_parse_params *params,
 		case WLAN_EID_CHANNEL_SWITCH_WRAPPER:
 			if (params->mode < IEEE80211_CONN_MODE_VHT)
 				break;
-			if (params->action) {
+			if (params->type == (IEEE80211_FTYPE_MGMT |
+					     IEEE80211_STYPE_ACTION)) {
 				elem_parse_failed =
 					IEEE80211_PARSE_ERR_UNEXPECTED_ELEM;
 				break;
@@ -619,12 +742,11 @@ _ieee802_11_parse_elems_full(struct ieee80211_elems_parse_params *params,
 						IEEE80211_PARSE_ERR_BAD_ELEM_SIZE;
 			}
 
-			subelem = cfg80211_find_ext_elem(WLAN_EID_TX_POWER_ENVELOPE,
-							 pos, elen);
-			if (subelem)
+			for_each_element_id(subelem, WLAN_EID_TX_POWER_ENVELOPE,
+					    pos, elen)
 				ieee80211_parse_tpe(&elems->csa_tpe,
-						    subelem->data + 1,
-						    subelem->datalen - 1);
+						    subelem->data,
+						    subelem->datalen);
 			break;
 		case WLAN_EID_COUNTRY:
 			elems->country_elem = pos;
@@ -757,10 +879,9 @@ static size_t ieee802_11_find_bssid_profile(const u8 *start, size_t len,
 					    u8 *nontransmitted_profile)
 {
 	const struct element *elem, *sub;
-	size_t profile_len = 0;
 
 	if (!bss || !bss->transmitted_bss)
-		return profile_len;
+		return 0;
 
 	for_each_element_id(elem, WLAN_EID_MULTIPLE_BSSID, start, len) {
 		if (elem->datalen < 2)
@@ -770,6 +891,7 @@ static size_t ieee802_11_find_bssid_profile(const u8 *start, size_t len,
 
 		for_each_element(sub, elem->data + 1, elem->datalen - 1) {
 			u8 new_bssid[ETH_ALEN];
+			size_t profile_len;
 			const u8 *index;
 
 			if (sub->id != 0 || sub->datalen < 4) {
@@ -818,9 +940,9 @@ static size_t ieee802_11_find_bssid_profile(const u8 *start, size_t len,
 	return 0;
 }
 
-static void
+static int
 ieee80211_mle_get_sta_prof(struct ieee80211_elems_parse *elems_parse,
-			   u8 link_id)
+			   int link_id)
 {
 	struct ieee802_11_elems *elems = &elems_parse->elems;
 	const struct ieee80211_multi_link_elem *ml = elems->ml_basic;
@@ -830,6 +952,7 @@ ieee80211_mle_get_sta_prof(struct ieee80211_elems_parse *elems_parse,
 	for_each_mle_subelement(sub, (u8 *)ml, ml_len) {
 		struct ieee80211_mle_per_sta_profile *prof = (void *)sub->data;
 		ssize_t sta_prof_len;
+		int prof_link_id;
 		u16 control;
 
 		if (sub->id != IEEE80211_MLE_SUBELEM_PER_STA_PROFILE)
@@ -837,16 +960,18 @@ ieee80211_mle_get_sta_prof(struct ieee80211_elems_parse *elems_parse,
 
 		if (!ieee80211_mle_basic_sta_prof_size_ok(sub->data,
 							  sub->datalen))
-			return;
+			return -1;
 
 		control = le16_to_cpu(prof->control);
+		prof_link_id = u16_get_bits(control,
+					    IEEE80211_MLE_STA_CONTROL_LINK_ID);
 
-		if (link_id != u16_get_bits(control,
-					    IEEE80211_MLE_STA_CONTROL_LINK_ID))
+		/* a link_id of -1 matches the first per-STA profile */
+		if (link_id != -1 && link_id != prof_link_id)
 			continue;
 
 		if (!(control & IEEE80211_MLE_STA_CONTROL_COMPLETE_PROFILE))
-			return;
+			return -1;
 
 		/* the sub element can be fragmented */
 		sta_prof_len =
@@ -859,26 +984,36 @@ ieee80211_mle_get_sta_prof(struct ieee80211_elems_parse *elems_parse,
 						    IEEE80211_MLE_SUBELEM_FRAGMENT);
 
 		if (sta_prof_len < 0)
-			return;
+			return -1;
 
 		elems->prof = (void *)elems_parse->scratch_pos;
 		elems->sta_prof_len = sta_prof_len;
 		elems_parse->scratch_pos += sta_prof_len;
 
-		return;
+		return prof_link_id;
 	}
+
+	return -1;
 }
 
 static const struct element *
 ieee80211_prep_mle_link_parse(struct ieee80211_elems_parse *elems_parse,
-			      struct ieee80211_elems_parse_params *params,
-			      struct ieee80211_elems_parse_params *sub)
+			      const struct ieee80211_elems_parse_params *params,
+			      struct ieee80211_elems_parse_params *sub,
+			      struct ieee80211_elems_parse_params *base)
 {
 	struct ieee802_11_elems *elems = &elems_parse->elems;
+	struct ieee80211_elems_parse_params new_base = *base;
 	struct ieee80211_mle_per_sta_profile *prof;
-	const struct element *tmp;
+	const struct element *ml_basic_elem = NULL;
+	size_t fixed_len = 4; /* capa/status */
+	const struct element *tmp, *ret;
 	ssize_t ml_len;
 	const u8 *end;
+
+	/* also AID in ST preparation response */
+	if (params->action_frame == IEEE80211_PARSE_ACTION_FRAME_ST_PREP_RESP)
+		fixed_len += 2;
 
 	if (params->mode < IEEE80211_CONN_MODE_EHT)
 		return NULL;
@@ -895,12 +1030,11 @@ ieee80211_prep_mle_link_parse(struct ieee80211_elems_parse *elems_parse,
 		    IEEE80211_ML_CONTROL_TYPE_BASIC)
 			continue;
 
-		elems_parse->ml_basic_elem = tmp;
+		ml_basic_elem = tmp;
 		break;
 	}
 
-	ml_len = cfg80211_defragment_element(elems_parse->ml_basic_elem,
-					     elems->ie_start,
+	ml_len = cfg80211_defragment_element(ml_basic_elem, elems->ie_start,
 					     elems->total_len,
 					     elems_parse->scratch_pos,
 					     elems_parse->scratch +
@@ -918,100 +1052,143 @@ ieee80211_prep_mle_link_parse(struct ieee80211_elems_parse *elems_parse,
 	if (params->link_id == -1)
 		return NULL;
 
-	ieee80211_mle_get_sta_prof(elems_parse, params->link_id);
+	/*
+	 * Per 35.3.3.5.2 "Inheritance from first Per-STA Profile subelement",
+	 * (Draft P802.11bn D1.5) the inheritance base is the first link and
+	 * not the outer frame elements (which don't exist) for the case of
+	 *  - EPP Capabilities And Operation Parameters frame,
+	 *  - UHR Neighboring AP Probe Response frame,
+	 *  - ST preparation request frame,
+	 *  - ST preparation response frame, and
+	 *  - ST execution response frame.
+	 *
+	 * We currently only parse the latter two.
+	 */
+	if (params->action_frame == IEEE80211_PARSE_ACTION_FRAME_ST_PREP_RESP ||
+	    params->action_frame == IEEE80211_PARSE_ACTION_FRAME_ST_EXEC_RESP) {
+		int first_link_id = ieee80211_mle_get_sta_prof(elems_parse, -1);
+
+		prof = elems->prof;
+		if (first_link_id >= 0 && prof &&
+		    elems->sta_prof_len >=
+		    sizeof(*prof) + prof->sta_info_len - 1 + fixed_len) {
+			/*
+			 * point the base parsing (to be inherited from)
+			 * to the first per-STA profile elements
+			 */
+			new_base.start = prof->variable +
+					 prof->sta_info_len - 1 + fixed_len;
+			end = (const u8 *)prof + elems->sta_prof_len;
+			new_base.len = end - new_base.start;
+			/* no link ID to look for and in MLE */
+			new_base.link_id = -1;
+
+			/* if it's the requested link, that's it */
+			if (first_link_id == params->link_id) {
+				*base = new_base;
+				elems_parse->inside_multilink = true;
+				return NULL;
+			}
+		}
+	}
+
+	if (ieee80211_mle_get_sta_prof(elems_parse, params->link_id) < 0) {
+		elems->prof = NULL;
+		elems->sta_prof_len = 0;
+		return NULL;
+	}
 	prof = elems->prof;
 
-	if (!prof)
-		return NULL;
-
-	/* check if we have the 4 bytes for the fixed part in assoc response */
-	if (elems->sta_prof_len < sizeof(*prof) + prof->sta_info_len - 1 + 4) {
+	/* check if we have the bytes for the fixed part */
+	if (elems->sta_prof_len < sizeof(*prof) + prof->sta_info_len -
+				  1 + fixed_len) {
 		elems->prof = NULL;
 		elems->sta_prof_len = 0;
 		return NULL;
 	}
 
 	/*
-	 * Skip the capability information and the status code that are expected
-	 * as part of the station profile in association response frames. Note
-	 * the -1 is because the 'sta_info_len' is accounted to as part of the
-	 * per-STA profile, but not part of the 'u8 variable[]' portion.
+	 * Skip the fixed fields that are expected as part of the station
+	 * profile. Note the -1 is because the 'sta_info_len' is accounted
+	 * to as part of the per-STA profile, but not part of the
+	 * 'u8 variable[]' portion.
 	 */
-	sub->start = prof->variable + prof->sta_info_len - 1 + 4;
+	sub->start = prof->variable + prof->sta_info_len - 1 + fixed_len;
 	end = (const u8 *)prof + elems->sta_prof_len;
 	sub->len = end - sub->start;
 
 	sub->mode = params->mode;
-	sub->action = params->action;
+	sub->type = params->type;
 	sub->from_ap = params->from_ap;
 	sub->link_id = -1;
 
-	return cfg80211_find_ext_elem(WLAN_EID_EXT_NON_INHERITANCE,
-				      sub->start, sub->len);
+	/* we changed the base for "first link" inheritance */
+	if (new_base.start != base->start) {
+		*base = new_base;
+		elems_parse->inside_multilink = true;
+	}
+
+	ret = cfg80211_find_ext_elem(WLAN_EID_EXT_NON_INHERITANCE,
+				     sub->start, sub->len);
+	if (ret)
+		return ret;
+
+	/*
+	 * Since we know we want and found a profile, apply an empty
+	 * non-inheritance if the profile didn't have one, so that any
+	 * element that shouldn't be inherited by spec isn't.
+	 */
+	return (const void *)empty_non_inheritance;
 }
 
-static void
-ieee80211_mle_defrag_reconf(struct ieee80211_elems_parse *elems_parse)
+static const void *
+ieee80211_mle_defrag(struct ieee80211_elems_parse *elems_parse,
+		     struct ieee80211_elem_defrag *defrag,
+		     size_t *out_len)
 {
-	struct ieee802_11_elems *elems = &elems_parse->elems;
+	const void *ret;
 	ssize_t ml_len;
 
-	ml_len = cfg80211_defragment_element(elems_parse->ml_reconf_elem,
-					     elems->ie_start,
-					     elems->total_len,
+	ml_len = cfg80211_defragment_element(defrag->elem,
+					     defrag->start, defrag->len,
 					     elems_parse->scratch_pos,
 					     elems_parse->scratch +
 						elems_parse->scratch_len -
 						elems_parse->scratch_pos,
 					     WLAN_EID_FRAGMENT);
 	if (ml_len < 0)
-		return;
-	elems->ml_reconf = (void *)elems_parse->scratch_pos;
-	elems->ml_reconf_len = ml_len;
+		return NULL;
+	ret = elems_parse->scratch_pos;
+	*out_len = ml_len;
 	elems_parse->scratch_pos += ml_len;
-}
-
-static void
-ieee80211_mle_defrag_epcs(struct ieee80211_elems_parse *elems_parse)
-{
-	struct ieee802_11_elems *elems = &elems_parse->elems;
-	ssize_t ml_len;
-
-	ml_len = cfg80211_defragment_element(elems_parse->ml_epcs_elem,
-					     elems->ie_start,
-					     elems->total_len,
-					     elems_parse->scratch_pos,
-					     elems_parse->scratch +
-						elems_parse->scratch_len -
-						elems_parse->scratch_pos,
-					     WLAN_EID_FRAGMENT);
-	if (ml_len < 0)
-		return;
-	elems->ml_epcs = (void *)elems_parse->scratch_pos;
-	elems->ml_epcs_len = ml_len;
-	elems_parse->scratch_pos += ml_len;
+	return ret;
 }
 
 struct ieee802_11_elems *
-ieee802_11_parse_elems_full(struct ieee80211_elems_parse_params *params)
+ieee802_11_parse_elems_full(const struct ieee80211_elems_parse_params *params)
 {
+	struct ieee80211_elems_parse_params base = *params;
 	struct ieee80211_elems_parse_params sub = {};
 	struct ieee80211_elems_parse *elems_parse;
 	const struct element *non_inherit = NULL;
 	struct ieee802_11_elems *elems;
 	size_t scratch_len = 3 * params->len;
-	bool multi_link_inner = false;
+	bool inside_multilink = false;
 
+	BUILD_BUG_ON(sizeof(empty_non_inheritance) != empty_non_inheritance[1] + 2);
 	BUILD_BUG_ON(offsetof(typeof(*elems_parse), elems) != 0);
 
 	/* cannot parse for both a specific link and non-transmitted BSS */
 	if (WARN_ON(params->link_id >= 0 && params->bss))
 		return NULL;
 
-	elems_parse = kzalloc(struct_size(elems_parse, scratch, scratch_len),
-			      GFP_ATOMIC);
+	elems_parse = kzalloc_flex(*elems_parse, scratch, scratch_len,
+				   GFP_ATOMIC);
 	if (!elems_parse)
 		return NULL;
+
+	elems_parse->elems.frame_type = params->type;
+	elems_parse->elems.from_ap = params->from_ap;
 
 	elems_parse->scratch_len = scratch_len;
 	elems_parse->scratch_pos = elems_parse->scratch;
@@ -1041,37 +1218,73 @@ ieee802_11_parse_elems_full(struct ieee80211_elems_parse_params *params)
 		sub.start = elems_parse->scratch_pos;
 		sub.mode = params->mode;
 		sub.len = nontx_len;
-		sub.action = params->action;
+		sub.type = params->type;
 		sub.link_id = params->link_id;
+
+		/* indicate to consumer whether or not profile was found */
+		if (params->bss->transmitted_bss && !nontx_len)
+			elems->mbssid_nontx_profile_missing = true;
 
 		/* consume the space used for non-transmitted profile */
 		elems_parse->scratch_pos += nontx_len;
 
 		non_inherit = cfg80211_find_ext_elem(WLAN_EID_EXT_NON_INHERITANCE,
 						     sub.start, nontx_len);
+		/*
+		 * If it's a non-transmitted BSS, we shouldn't pick
+		 * any elements in the outer parsing that shouldn't
+		 * be inherited. If the profile has a non-inheritance
+		 * element this automatically happens, but if not then
+		 * provide an empty one so that the hard-coded elements
+		 * in cfg80211_is_element_inherited() are ignored, but
+		 * it must be called.
+		 */
+		if (params->bss->transmitted_bss && !non_inherit)
+			non_inherit = (const void *)empty_non_inheritance;
 	} else {
-		/* must always parse to get elems_parse->ml_basic_elem */
+		/*
+		 * Find the multi-link element and the non-inherit element inside
+		 * the applicable profile, if requested by params->link_id >= 0.
+		 */
 		non_inherit = ieee80211_prep_mle_link_parse(elems_parse, params,
-							    &sub);
-		multi_link_inner = true;
+							    &sub, &base);
+		inside_multilink = true;
 	}
 
 	elems_parse->skip_vendor =
 		cfg80211_find_elem(WLAN_EID_VENDOR_SPECIFIC,
 				   sub.start, sub.len);
-	elems->crc = _ieee802_11_parse_elems_full(params, elems_parse,
+	elems->crc = _ieee802_11_parse_elems_full(&base, elems_parse,
 						  non_inherit);
 
 	/* Override with nontransmitted/per-STA profile if found */
 	if (sub.len) {
-		elems_parse->multi_link_inner = multi_link_inner;
+		elems_parse->inside_multilink = inside_multilink;
 		elems_parse->skip_vendor = false;
 		_ieee802_11_parse_elems_full(&sub, elems_parse, NULL);
 	}
 
-	ieee80211_mle_defrag_reconf(elems_parse);
+	elems->ml_reconf = ieee80211_mle_defrag(elems_parse,
+						&elems_parse->ml_reconf,
+						&elems->ml_reconf_len);
+	elems->ml_epcs = ieee80211_mle_defrag(elems_parse,
+					      &elems_parse->ml_epcs,
+					      &elems->ml_epcs_len);
+	if (!elems->ml_basic)
+		elems->ml_basic = ieee80211_mle_defrag(elems_parse,
+						       &elems_parse->ml_basic,
+						       &elems->ml_basic_len);
 
-	ieee80211_mle_defrag_epcs(elems_parse);
+	elems->uhr_param_upd = ieee80211_mle_defrag(elems_parse,
+						    &elems_parse->uhr_param_upd,
+						    &elems->uhr_param_upd_len);
+	if (elems_parse->uhr_param_upd.elem &&
+	    !ieee80211_uhr_param_update_ok(elems->uhr_param_upd,
+					   elems->uhr_param_upd_len)) {
+		elems->uhr_param_upd = NULL;
+		elems->uhr_param_upd_len = 0;
+		elems->parse_error |= IEEE80211_PARSE_ERR_INVALID_UHR_PARAM_UPD;
+	}
 
 	if (elems->tim && !elems->parse_error) {
 		const struct ieee80211_tim_ie *tim_ie = elems->tim;
@@ -1095,8 +1308,7 @@ ieee802_11_parse_elems_full(struct ieee80211_elems_parse_params *params)
 }
 EXPORT_SYMBOL_IF_KUNIT(ieee802_11_parse_elems_full);
 
-int ieee80211_parse_bitrates(enum nl80211_chan_width width,
-			     const struct ieee80211_supported_band *sband,
+int ieee80211_parse_bitrates(const struct ieee80211_supported_band *sband,
 			     const u8 *srates, int srates_len, u32 *rates)
 {
 	struct ieee80211_rate *br;

@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: ISC
+// SPDX-License-Identifier: BSD-3-Clause-Clear
 /*
  * Copyright (C) 2016 Felix Fietkau <nbd@nbd.name>
  */
@@ -43,6 +43,9 @@ static int
 mt76_napi_threaded_get(void *data, u64 *val)
 {
 	struct mt76_dev *dev = data;
+
+	if (!dev->napi_dev)
+		return -EOPNOTSUPP;
 
 	*val = dev->napi_dev->threaded;
 	return 0;
@@ -93,9 +96,9 @@ void mt76_seq_puts_array(struct seq_file *file, const char *str,
 {
 	int i;
 
-	seq_printf(file, "%10s:", str);
+	seq_printf(file, "%16s:", str);
 	for (i = 0; i < len; i++)
-		seq_printf(file, " %2d", val[i]);
+		seq_printf(file, " %4d", val[i]);
 	seq_puts(file, "\n");
 }
 EXPORT_SYMBOL_GPL(mt76_seq_puts_array);

@@ -14,11 +14,13 @@
 #include <linux/slab.h>
 #include <linux/types.h>
 #include <linux/uaccess.h>
+#include <linux/uio.h>
 #include <linux/compat.h>
 #include <linux/sched/signal.h>
 #include <linux/memcontrol.h>
 #include <linux/statfs.h>
 #include <linux/exportfs.h>
+#include <linux/pidfd.h>
 
 #include <asm/ioctls.h>
 
@@ -111,7 +113,12 @@ static DECLARE_DELAYED_WORK(perm_group_work, perm_group_watchdog);
 
 static void perm_group_watchdog_schedule(void)
 {
-	schedule_delayed_work(&perm_group_work, secs_to_jiffies(perm_group_timeout));
+	int timeout = READ_ONCE(perm_group_timeout);
+
+	if (!timeout)
+		return;
+
+	schedule_delayed_work(&perm_group_work, secs_to_jiffies(timeout));
 }
 
 static void perm_group_watchdog(struct work_struct *work)
@@ -194,7 +201,7 @@ static void fanotify_perm_watchdog_group_add(struct fsnotify_group *group)
  *
  * Internal and external open flags are stored together in field f_flags of
  * struct file. Only external open flags shall be allowed in event_f_flags.
- * Internal flags like FMODE_EXEC shall be excluded.
+ * Internal flags like __FMODE_EXEC shall be excluded.
  */
 #define	FANOTIFY_INIT_ALL_EVENT_F_BITS				( \
 		O_ACCMODE	| O_APPEND	| O_NONBLOCK	| \
@@ -373,14 +380,14 @@ static int create_fd(struct fsnotify_group *group, const struct path *path,
 	return client_fd;
 }
 
-static int process_access_response_info(const char __user *info,
+static int process_access_response_info(struct iov_iter *from,
 					size_t info_len,
 				struct fanotify_response_info_audit_rule *friar)
 {
 	if (info_len != sizeof(*friar))
 		return -EINVAL;
 
-	if (copy_from_user(friar, info, sizeof(*friar)))
+	if (!copy_from_iter_full(friar, sizeof(*friar), from))
 		return -EFAULT;
 
 	if (friar->hdr.type != FAN_RESPONSE_INFO_AUDIT_RULE)
@@ -420,7 +427,7 @@ static void finish_permission_event(struct fsnotify_group *group,
 
 static int process_access_response(struct fsnotify_group *group,
 				   struct fanotify_response *response_struct,
-				   const char __user *info,
+				   struct iov_iter *info,
 				   size_t info_len)
 {
 	struct fanotify_perm_event *event;
@@ -430,8 +437,8 @@ static int process_access_response(struct fsnotify_group *group,
 	int ret = info_len;
 	struct fanotify_response_info_audit_rule friar;
 
-	pr_debug("%s: group=%p fd=%d response=%x errno=%d buf=%p size=%zu\n",
-		 __func__, group, fd, response, errno, info, info_len);
+	pr_debug("%s: group=%p fd=%d response=%x errno=%d size=%zu\n",
+		 __func__, group, fd, response, errno, info_len);
 	/*
 	 * make sure the response is valid, if invalid we do nothing and either
 	 * userspace can send a valid response or we will clean it up after the
@@ -505,26 +512,26 @@ static int process_access_response(struct fsnotify_group *group,
 }
 
 static size_t copy_mnt_info_to_user(struct fanotify_event *event,
-				    char __user *buf, int count)
+				    struct iov_iter *to)
 {
 	struct fanotify_event_info_mnt info = { };
 
 	info.hdr.info_type = FAN_EVENT_INFO_TYPE_MNT;
 	info.hdr.len = FANOTIFY_MNT_INFO_LEN;
 
-	if (WARN_ON(count < info.hdr.len))
+	if (WARN_ON(iov_iter_count(to) < info.hdr.len))
 		return -EFAULT;
 
 	info.mnt_id = FANOTIFY_ME(event)->mnt_id;
 
-	if (copy_to_user(buf, &info, sizeof(info)))
+	if (copy_to_iter(&info, sizeof(info), to) != sizeof(info))
 		return -EFAULT;
 
 	return info.hdr.len;
 }
 
 static size_t copy_error_info_to_user(struct fanotify_event *event,
-				      char __user *buf, int count)
+				      struct iov_iter *to)
 {
 	struct fanotify_event_info_error info = { };
 	struct fanotify_error_event *fee = FANOTIFY_EE(event);
@@ -532,13 +539,13 @@ static size_t copy_error_info_to_user(struct fanotify_event *event,
 	info.hdr.info_type = FAN_EVENT_INFO_TYPE_ERROR;
 	info.hdr.len = FANOTIFY_ERROR_INFO_LEN;
 
-	if (WARN_ON(count < info.hdr.len))
+	if (WARN_ON(iov_iter_count(to) < info.hdr.len))
 		return -EFAULT;
 
 	info.error = fee->error;
 	info.error_count = fee->err_count;
 
-	if (copy_to_user(buf, &info, sizeof(info)))
+	if (copy_to_iter(&info, sizeof(info), to) != sizeof(info))
 		return -EFAULT;
 
 	return info.hdr.len;
@@ -547,7 +554,7 @@ static size_t copy_error_info_to_user(struct fanotify_event *event,
 static int copy_fid_info_to_user(__kernel_fsid_t *fsid, struct fanotify_fh *fh,
 				 int info_type, const char *name,
 				 size_t name_len,
-				 char __user *buf, size_t count)
+				 struct iov_iter *to)
 {
 	struct fanotify_event_info_fid info = { };
 	struct file_handle handle = { };
@@ -557,9 +564,9 @@ static int copy_fid_info_to_user(__kernel_fsid_t *fsid, struct fanotify_fh *fh,
 	size_t len = info_len;
 
 	pr_debug("%s: fh_len=%zu name_len=%zu, info_len=%zu, count=%zu\n",
-		 __func__, fh_len, name_len, info_len, count);
+		 __func__, fh_len, name_len, info_len, iov_iter_count(to));
 
-	if (WARN_ON_ONCE(len < sizeof(info) || len > count))
+	if (WARN_ON_ONCE(len < sizeof(info) || len > iov_iter_count(to)))
 		return -EFAULT;
 
 	/*
@@ -585,10 +592,9 @@ static int copy_fid_info_to_user(__kernel_fsid_t *fsid, struct fanotify_fh *fh,
 	info.hdr.info_type = info_type;
 	info.hdr.len = len;
 	info.fsid = *fsid;
-	if (copy_to_user(buf, &info, sizeof(info)))
+	if (copy_to_iter(&info, sizeof(info), to) != sizeof(info))
 		return -EFAULT;
 
-	buf += sizeof(info);
 	len -= sizeof(info);
 	if (WARN_ON_ONCE(len < sizeof(handle)))
 		return -EFAULT;
@@ -600,10 +606,9 @@ static int copy_fid_info_to_user(__kernel_fsid_t *fsid, struct fanotify_fh *fh,
 	if (!fh_len)
 		handle.handle_type = FILEID_INVALID;
 
-	if (copy_to_user(buf, &handle, sizeof(handle)))
+	if (copy_to_iter(&handle, sizeof(handle), to) != sizeof(handle))
 		return -EFAULT;
 
-	buf += sizeof(handle);
 	len -= sizeof(handle);
 	if (WARN_ON_ONCE(len < fh_len))
 		return -EFAULT;
@@ -617,10 +622,9 @@ static int copy_fid_info_to_user(__kernel_fsid_t *fsid, struct fanotify_fh *fh,
 		memcpy(bounce, fh_buf, fh_len);
 		fh_buf = bounce;
 	}
-	if (copy_to_user(buf, fh_buf, fh_len))
+	if (copy_to_iter(fh_buf, fh_len, to) != fh_len)
 		return -EFAULT;
 
-	buf += fh_len;
 	len -= fh_len;
 
 	if (name_len) {
@@ -629,60 +633,54 @@ static int copy_fid_info_to_user(__kernel_fsid_t *fsid, struct fanotify_fh *fh,
 		if (WARN_ON_ONCE(len < name_len))
 			return -EFAULT;
 
-		if (copy_to_user(buf, name, name_len))
+		if (copy_to_iter(name, name_len, to) != name_len)
 			return -EFAULT;
 
-		buf += name_len;
 		len -= name_len;
 	}
 
 	/* Pad with 0's */
 	WARN_ON_ONCE(len < 0 || len >= FANOTIFY_EVENT_ALIGN);
-	if (len > 0 && clear_user(buf, len))
+	if (len > 0 && iov_iter_zero(len, to) != len)
 		return -EFAULT;
 
 	return info_len;
 }
 
-static int copy_pidfd_info_to_user(int pidfd,
-				   char __user *buf,
-				   size_t count)
+static int copy_pidfd_info_to_user(int pidfd, struct iov_iter *to)
 {
 	struct fanotify_event_info_pidfd info = { };
 	size_t info_len = FANOTIFY_PIDFD_INFO_LEN;
 
-	if (WARN_ON_ONCE(info_len > count))
+	if (WARN_ON_ONCE(info_len > iov_iter_count(to)))
 		return -EFAULT;
 
 	info.hdr.info_type = FAN_EVENT_INFO_TYPE_PIDFD;
 	info.hdr.len = info_len;
 	info.pidfd = pidfd;
 
-	if (copy_to_user(buf, &info, info_len))
+	if (copy_to_iter(&info, info_len, to) != info_len)
 		return -EFAULT;
 
 	return info_len;
 }
 
 static size_t copy_range_info_to_user(struct fanotify_event *event,
-				      char __user *buf, int count)
+				      struct iov_iter *to)
 {
 	struct fanotify_perm_event *pevent = FANOTIFY_PERM(event);
 	struct fanotify_event_info_range info = { };
 	size_t info_len = FANOTIFY_RANGE_INFO_LEN;
 
-	if (WARN_ON_ONCE(info_len > count))
+	if (WARN_ON_ONCE(info_len > iov_iter_count(to)))
 		return -EFAULT;
-
-	if (WARN_ON_ONCE(!pevent->ppos))
-		return -EINVAL;
 
 	info.hdr.info_type = FAN_EVENT_INFO_TYPE_RANGE;
 	info.hdr.len = info_len;
-	info.offset = *(pevent->ppos);
+	info.offset = pevent->pos;
 	info.count = pevent->count;
 
-	if (copy_to_user(buf, &info, info_len))
+	if (copy_to_iter(&info, info_len, to) != info_len)
 		return -EFAULT;
 
 	return info_len;
@@ -691,7 +689,7 @@ static size_t copy_range_info_to_user(struct fanotify_event *event,
 static int copy_info_records_to_user(struct fanotify_event *event,
 				     struct fanotify_info *info,
 				     unsigned int info_mode, int pidfd,
-				     char __user *buf, size_t count)
+				     struct iov_iter *to)
 {
 	int ret, total_bytes = 0, info_type = 0;
 	unsigned int fid_mode = info_mode & FANOTIFY_FID_BITS;
@@ -715,12 +713,10 @@ static int copy_info_records_to_user(struct fanotify_event *event,
 					    fanotify_info_dir_fh(info),
 					    info_type,
 					    fanotify_info_name(info),
-					    info->name_len, buf, count);
+					    info->name_len, to);
 		if (ret < 0)
 			return ret;
 
-		buf += ret;
-		count -= ret;
 		total_bytes += ret;
 	}
 
@@ -731,12 +727,10 @@ static int copy_info_records_to_user(struct fanotify_event *event,
 					    fanotify_info_dir2_fh(info),
 					    info_type,
 					    fanotify_info_name2(info),
-					    info->name2_len, buf, count);
+					    info->name2_len, to);
 		if (ret < 0)
 			return ret;
 
-		buf += ret;
-		count -= ret;
 		total_bytes += ret;
 	}
 
@@ -780,50 +774,39 @@ static int copy_info_records_to_user(struct fanotify_event *event,
 
 		ret = copy_fid_info_to_user(fanotify_event_fsid(event),
 					    fanotify_event_object_fh(event),
-					    info_type, dot, dot_len,
-					    buf, count);
+					    info_type, dot, dot_len, to);
 		if (ret < 0)
 			return ret;
 
-		buf += ret;
-		count -= ret;
 		total_bytes += ret;
 	}
 
 	if (pidfd_mode) {
-		ret = copy_pidfd_info_to_user(pidfd, buf, count);
+		ret = copy_pidfd_info_to_user(pidfd, to);
 		if (ret < 0)
 			return ret;
 
-		buf += ret;
-		count -= ret;
 		total_bytes += ret;
 	}
 
 	if (fanotify_is_error_event(event->mask)) {
-		ret = copy_error_info_to_user(event, buf, count);
+		ret = copy_error_info_to_user(event, to);
 		if (ret < 0)
 			return ret;
-		buf += ret;
-		count -= ret;
 		total_bytes += ret;
 	}
 
 	if (fanotify_event_has_access_range(event)) {
-		ret = copy_range_info_to_user(event, buf, count);
+		ret = copy_range_info_to_user(event, to);
 		if (ret < 0)
 			return ret;
-		buf += ret;
-		count -= ret;
 		total_bytes += ret;
 	}
 
 	if (fanotify_is_mnt_event(event->mask)) {
-		ret = copy_mnt_info_to_user(event, buf, count);
+		ret = copy_mnt_info_to_user(event, to);
 		if (ret < 0)
 			return ret;
-		buf += ret;
-		count -= ret;
 		total_bytes += ret;
 	}
 
@@ -832,7 +815,7 @@ static int copy_info_records_to_user(struct fanotify_event *event,
 
 static ssize_t copy_event_to_user(struct fsnotify_group *group,
 				  struct fanotify_event *event,
-				  char __user *buf, size_t count)
+				  struct iov_iter *to)
 {
 	struct fanotify_event_metadata metadata;
 	const struct path *path = fanotify_event_path(event);
@@ -903,25 +886,13 @@ static ssize_t copy_event_to_user(struct fsnotify_group *group,
 		metadata.fd = fd >= 0 ? fd : FAN_NOFD;
 
 	if (pidfd_mode) {
-		/*
-		 * Complain if the FAN_REPORT_PIDFD and FAN_REPORT_TID mutual
-		 * exclusion is ever lifted. At the time of incoporating pidfd
-		 * support within fanotify, the pidfd API only supported the
-		 * creation of pidfds for thread-group leaders.
-		 */
-		WARN_ON_ONCE(FAN_GROUP_FLAG(group, FAN_REPORT_TID));
+		unsigned int pidfd_flags = PIDFD_STALE;
 
-		/*
-		 * The PIDTYPE_TGID check for an event->pid is performed
-		 * preemptively in an attempt to catch out cases where the event
-		 * listener reads events after the event generating process has
-		 * already terminated.  Depending on flag FAN_REPORT_FD_ERROR,
-		 * report either -ESRCH or FAN_NOPIDFD to the event listener in
-		 * those cases with all other pidfd creation errors reported as
-		 * the error code itself or as FAN_EPIDFD.
-		 */
-		if (metadata.pid && pid_has_task(event->pid, PIDTYPE_TGID))
-			pidfd = pidfd_prepare(event->pid, 0, &pidfd_file);
+		if (FAN_GROUP_FLAG(group, FAN_REPORT_TID))
+			pidfd_flags |= PIDFD_THREAD;
+
+		if (metadata.pid)
+			pidfd = pidfd_prepare(event->pid, pidfd_flags, &pidfd_file);
 
 		if (!FAN_GROUP_FLAG(group, FAN_REPORT_FD_ERROR) && pidfd < 0)
 			pidfd = pidfd == -ESRCH ? FAN_NOPIDFD : FAN_EPIDFD;
@@ -932,17 +903,14 @@ static ssize_t copy_event_to_user(struct fsnotify_group *group,
 	 * Sanity check copy size in case get_one_event() and
 	 * event_len sizes ever get out of sync.
 	 */
-	if (WARN_ON_ONCE(metadata.event_len > count))
+	if (WARN_ON_ONCE(metadata.event_len > iov_iter_count(to)))
 		goto out_close_fd;
 
-	if (copy_to_user(buf, &metadata, FAN_EVENT_METADATA_LEN))
+	if (copy_to_iter(&metadata, FAN_EVENT_METADATA_LEN, to) !=
+	    FAN_EVENT_METADATA_LEN)
 		goto out_close_fd;
 
-	buf += FAN_EVENT_METADATA_LEN;
-	count -= FAN_EVENT_METADATA_LEN;
-
-	ret = copy_info_records_to_user(event, info, info_mode, pidfd,
-					buf, count);
+	ret = copy_info_records_to_user(event, info, info_mode, pidfd, to);
 	if (ret < 0)
 		goto out_close_fd;
 
@@ -986,16 +954,15 @@ static __poll_t fanotify_poll(struct file *file, poll_table *wait)
 	return ret;
 }
 
-static ssize_t fanotify_read(struct file *file, char __user *buf,
-			     size_t count, loff_t *pos)
+static ssize_t fanotify_read(struct kiocb *iocb, struct iov_iter *to)
 {
+	struct file *file = iocb->ki_filp;
 	struct fsnotify_group *group;
 	struct fanotify_event *event;
-	char __user *start;
+	size_t done = 0;
 	int ret;
 	DEFINE_WAIT_FUNC(wait, woken_wake_function);
 
-	start = buf;
 	group = file->private_data;
 
 	pr_debug("%s: group=%p\n", __func__, group);
@@ -1007,7 +974,7 @@ static ssize_t fanotify_read(struct file *file, char __user *buf,
 		 * in case there are lots of available events.
 		 */
 		cond_resched();
-		event = get_one_event(group, count);
+		event = get_one_event(group, iov_iter_count(to));
 		if (IS_ERR(event)) {
 			ret = PTR_ERR(event);
 			break;
@@ -1015,21 +982,22 @@ static ssize_t fanotify_read(struct file *file, char __user *buf,
 
 		if (!event) {
 			ret = -EAGAIN;
-			if (file->f_flags & O_NONBLOCK)
+			if (file->f_flags & O_NONBLOCK ||
+			    iocb->ki_flags & IOCB_NOWAIT)
 				break;
 
 			ret = -ERESTARTSYS;
 			if (signal_pending(current))
 				break;
 
-			if (start != buf)
+			if (done)
 				break;
 
 			wait_woken(&wait, TASK_INTERRUPTIBLE, MAX_SCHEDULE_TIMEOUT);
 			continue;
 		}
 
-		ret = copy_event_to_user(group, event, buf, count);
+		ret = copy_event_to_user(group, event, to);
 
 		/*
 		 * Permission events get queued to wait for response.  Other
@@ -1053,40 +1021,39 @@ static ssize_t fanotify_read(struct file *file, char __user *buf,
 		}
 		if (ret < 0)
 			break;
-		buf += ret;
-		count -= ret;
+		done += ret;
 	}
 	remove_wait_queue(&group->notification_waitq, &wait);
 
-	if (start != buf && ret != -EFAULT)
-		ret = buf - start;
+	if (done && ret != -EFAULT)
+		ret = done;
 	return ret;
 }
 
-static ssize_t fanotify_write(struct file *file, const char __user *buf, size_t count, loff_t *pos)
+static ssize_t fanotify_write(struct kiocb *iocb, struct iov_iter *from)
 {
 	struct fanotify_response response;
 	struct fsnotify_group *group;
+	size_t count = iov_iter_count(from);
 	int ret;
-	const char __user *info_buf = buf + sizeof(struct fanotify_response);
 	size_t info_len;
 
 	if (!IS_ENABLED(CONFIG_FANOTIFY_ACCESS_PERMISSIONS))
 		return -EINVAL;
 
-	group = file->private_data;
+	group = iocb->ki_filp->private_data;
 
 	pr_debug("%s: group=%p count=%zu\n", __func__, group, count);
 
 	if (count < sizeof(response))
 		return -EINVAL;
 
-	if (copy_from_user(&response, buf, sizeof(response)))
+	if (!copy_from_iter_full(&response, sizeof(response), from))
 		return -EFAULT;
 
 	info_len = count - sizeof(response);
 
-	ret = process_access_response(group, &response, info_buf, info_len);
+	ret = process_access_response(group, &response, from, info_len);
 	if (ret < 0)
 		count = ret;
 	else
@@ -1156,11 +1123,13 @@ static long fanotify_ioctl(struct file *file, unsigned int cmd, unsigned long ar
 {
 	struct fsnotify_group *group;
 	struct fsnotify_event *fsn_event;
+	unsigned int info_mode;
 	void __user *p;
 	int ret = -ENOTTY;
 	size_t send_len = 0;
 
 	group = file->private_data;
+	info_mode = FAN_GROUP_FLAG(group, FANOTIFY_INFO_MODES);
 
 	p = (void __user *) arg;
 
@@ -1168,7 +1137,8 @@ static long fanotify_ioctl(struct file *file, unsigned int cmd, unsigned long ar
 	case FIONREAD:
 		spin_lock(&group->notification_lock);
 		list_for_each_entry(fsn_event, &group->notification_list, list)
-			send_len += FAN_EVENT_METADATA_LEN;
+			send_len += fanotify_event_len(info_mode,
+						       FANOTIFY_E(fsn_event));
 		spin_unlock(&group->notification_lock);
 		ret = put_user(send_len, (int __user *) p);
 		break;
@@ -1180,8 +1150,8 @@ static long fanotify_ioctl(struct file *file, unsigned int cmd, unsigned long ar
 static const struct file_operations fanotify_fops = {
 	.show_fdinfo	= fanotify_show_fdinfo,
 	.poll		= fanotify_poll,
-	.read		= fanotify_read,
-	.write		= fanotify_write,
+	.read_iter	= fanotify_read,
+	.write_iter	= fanotify_write,
 	.fasync		= NULL,
 	.release	= fanotify_release,
 	.unlocked_ioctl	= fanotify_ioctl,
@@ -1210,6 +1180,7 @@ static int fanotify_find_path(int dfd, const char __user *filename,
 
 		*path = fd_file(f)->f_path;
 		path_get(path);
+		ret = 0;
 	} else {
 		unsigned int lookup_flags = 0;
 
@@ -1219,22 +1190,7 @@ static int fanotify_find_path(int dfd, const char __user *filename,
 			lookup_flags |= LOOKUP_DIRECTORY;
 
 		ret = user_path_at(dfd, filename, lookup_flags, path);
-		if (ret)
-			goto out;
 	}
-
-	/* you can only watch an inode if you have read permissions on it */
-	ret = path_permission(path, MAY_READ);
-	if (ret) {
-		path_put(path);
-		goto out;
-	}
-
-	ret = security_path_notify(path, mask, obj_type);
-	if (ret)
-		path_put(path);
-
-out:
 	return ret;
 }
 
@@ -1249,9 +1205,10 @@ static __u32 fanotify_mark_remove_from_mask(struct fsnotify_mark *fsn_mark,
 	spin_lock(&fsn_mark->lock);
 	oldmask = fsnotify_calc_mask(fsn_mark);
 	if (!(flags & FANOTIFY_MARK_IGNORE_BITS)) {
-		fsn_mark->mask &= ~mask;
+		WRITE_ONCE(fsn_mark->mask, fsn_mark->mask & ~mask);
 	} else {
-		fsn_mark->ignore_mask &= ~mask;
+		WRITE_ONCE(fsn_mark->ignore_mask,
+			   fsn_mark->ignore_mask & ~mask);
 	}
 	newmask = fsnotify_calc_mask(fsn_mark);
 	/*
@@ -1284,7 +1241,7 @@ static int fanotify_remove_mark(struct fsnotify_group *group,
 	removed = fanotify_mark_remove_from_mask(fsn_mark, mask, flags,
 						 umask, &destroy_mark);
 	if (removed & fsnotify_conn_mask(fsn_mark->connector))
-		fsnotify_recalc_mask(fsn_mark->connector);
+		fsnotify_recalc_mask_and_update_children(fsn_mark->connector);
 	if (destroy_mark)
 		fsnotify_detach_mark(fsn_mark);
 	fsnotify_group_unlock(group);
@@ -1310,7 +1267,8 @@ static bool fanotify_mark_update_flags(struct fsnotify_mark *fsn_mark,
 	 * will result in EEXIST error.
 	 */
 	if (ignore == FAN_MARK_IGNORE)
-		fsn_mark->flags |= FSNOTIFY_MARK_FLAG_HAS_IGNORE_FLAGS;
+		WRITE_ONCE(fsn_mark->flags, fsn_mark->flags |
+			   FSNOTIFY_MARK_FLAG_HAS_IGNORE_FLAGS);
 
 	/*
 	 * Setting FAN_MARK_IGNORED_SURV_MODIFY for the first time may lead to
@@ -1319,7 +1277,8 @@ static bool fanotify_mark_update_flags(struct fsnotify_mark *fsn_mark,
 	 */
 	if (ignore && (fan_flags & FAN_MARK_IGNORED_SURV_MODIFY) &&
 	    !(fsn_mark->flags & FSNOTIFY_MARK_FLAG_IGNORED_SURV_MODIFY)) {
-		fsn_mark->flags |= FSNOTIFY_MARK_FLAG_IGNORED_SURV_MODIFY;
+		WRITE_ONCE(fsn_mark->flags, fsn_mark->flags |
+			   FSNOTIFY_MARK_FLAG_IGNORED_SURV_MODIFY);
 		if (!(fsn_mark->mask & FS_MODIFY))
 			recalc = true;
 	}
@@ -1333,7 +1292,8 @@ static bool fanotify_mark_update_flags(struct fsnotify_mark *fsn_mark,
 	 * When removed, fsnotify_recalc_mask() will take the inode ref.
 	 */
 	WARN_ON_ONCE(!want_iref);
-	fsn_mark->flags &= ~FSNOTIFY_MARK_FLAG_NO_IREF;
+	WRITE_ONCE(fsn_mark->flags,
+		   fsn_mark->flags & ~FSNOTIFY_MARK_FLAG_NO_IREF);
 
 	return true;
 }
@@ -1341,16 +1301,19 @@ static bool fanotify_mark_update_flags(struct fsnotify_mark *fsn_mark,
 static bool fanotify_mark_add_to_mask(struct fsnotify_mark *fsn_mark,
 				      __u32 mask, unsigned int fan_flags)
 {
+	__u32 old_mask;
 	bool recalc;
 
 	spin_lock(&fsn_mark->lock);
-	if (!(fan_flags & FANOTIFY_MARK_IGNORE_BITS))
-		fsn_mark->mask |= mask;
-	else
-		fsn_mark->ignore_mask |= mask;
-
-	recalc = fsnotify_calc_mask(fsn_mark) &
-		~fsnotify_conn_mask(fsn_mark->connector);
+	if (!(fan_flags & FANOTIFY_MARK_IGNORE_BITS)) {
+		old_mask = fsn_mark->mask;
+		WRITE_ONCE(fsn_mark->mask, old_mask | mask);
+		recalc = old_mask != fsn_mark->mask;
+	} else {
+		WRITE_ONCE(fsn_mark->ignore_mask,
+			   fsn_mark->ignore_mask | mask);
+		recalc = true;
+	}
 
 	recalc |= fanotify_mark_update_flags(fsn_mark, fan_flags);
 	spin_unlock(&fsn_mark->lock);
@@ -1396,7 +1359,8 @@ static int fanotify_set_mark_fsid(struct fsnotify_group *group,
 		return 0;
 
 	/* Do not allow mixing of marks with weak and strong fsid */
-	if ((mark->flags ^ old->flags) & FSNOTIFY_MARK_FLAG_WEAK_FSID)
+	if ((mark->flags ^ READ_ONCE(old->flags)) &
+	    FSNOTIFY_MARK_FLAG_WEAK_FSID)
 		return -EXDEV;
 
 	/* Allow mixing of marks with strong fsid from different fs */
@@ -1483,18 +1447,20 @@ static int fanotify_group_init_error_pool(struct fsnotify_group *group)
 static int fanotify_may_update_existing_mark(struct fsnotify_mark *fsn_mark,
 					     __u32 mask, unsigned int fan_flags)
 {
+	unsigned int flags = READ_ONCE(fsn_mark->flags);
+
 	/*
 	 * Non evictable mark cannot be downgraded to evictable mark.
 	 */
 	if (fan_flags & FAN_MARK_EVICTABLE &&
-	    !(fsn_mark->flags & FSNOTIFY_MARK_FLAG_NO_IREF))
+	    !(flags & FSNOTIFY_MARK_FLAG_NO_IREF))
 		return -EEXIST;
 
 	/*
 	 * New ignore mask semantics cannot be downgraded to old semantics.
 	 */
 	if (fan_flags & FAN_MARK_IGNORED_MASK &&
-	    fsn_mark->flags & FSNOTIFY_MARK_FLAG_HAS_IGNORE_FLAGS)
+	    flags & FSNOTIFY_MARK_FLAG_HAS_IGNORE_FLAGS)
 		return -EEXIST;
 
 	/*
@@ -1505,11 +1471,11 @@ static int fanotify_may_update_existing_mark(struct fsnotify_mark *fsn_mark,
 	 */
 	if (fan_flags & FAN_MARK_IGNORE &&
 	    !(fan_flags & FAN_MARK_IGNORED_SURV_MODIFY) &&
-	    fsn_mark->flags & FSNOTIFY_MARK_FLAG_IGNORED_SURV_MODIFY)
+	    flags & FSNOTIFY_MARK_FLAG_IGNORED_SURV_MODIFY)
 		return -EEXIST;
 
 	/* For now pre-content events are not generated for directories */
-	mask |= fsn_mark->mask;
+	mask |= READ_ONCE(fsn_mark->mask);
 	if (mask & FANOTIFY_PRE_CONTENT_EVENTS && mask & FAN_ONDIR)
 		return -EEXIST;
 
@@ -1556,7 +1522,7 @@ static int fanotify_add_mark(struct fsnotify_group *group,
 
 	recalc = fanotify_mark_add_to_mask(fsn_mark, mask, fan_flags);
 	if (recalc)
-		fsnotify_recalc_mask(fsn_mark->connector);
+		fsnotify_recalc_mask_and_update_children(fsn_mark->connector);
 
 out:
 	fsnotify_group_unlock(group);
@@ -1573,7 +1539,7 @@ static struct fsnotify_event *fanotify_alloc_overflow_event(void)
 {
 	struct fanotify_event *oevent;
 
-	oevent = kmalloc(sizeof(*oevent), GFP_KERNEL_ACCOUNT);
+	oevent = kmalloc_obj(*oevent, GFP_KERNEL_ACCOUNT);
 	if (!oevent)
 		return NULL;
 
@@ -1597,31 +1563,36 @@ static struct hlist_head *fanotify_alloc_merge_hash(void)
 	return hash;
 }
 
+DEFINE_CLASS(fsnotify_group,
+	     struct fsnotify_group *,
+	     if (!IS_ERR_OR_NULL(_T)) fsnotify_destroy_group(_T),
+	     fsnotify_alloc_group(ops, flags),
+	     const struct fsnotify_ops *ops, int flags)
+
 /* fanotify syscalls */
 SYSCALL_DEFINE2(fanotify_init, unsigned int, flags, unsigned int, event_f_flags)
 {
 	struct user_namespace *user_ns = current_user_ns();
-	struct fsnotify_group *group;
 	int f_flags, fd;
 	unsigned int fid_mode = flags & FANOTIFY_FID_BITS;
 	unsigned int class = flags & FANOTIFY_CLASS_BITS;
 	unsigned int internal_flags = 0;
-	struct file *file;
 
 	pr_debug("%s: flags=%x event_f_flags=%x\n",
 		 __func__, flags, event_f_flags);
 
-	if (!capable(CAP_SYS_ADMIN)) {
-		/*
-		 * An unprivileged user can setup an fanotify group with
-		 * limited functionality - an unprivileged group is limited to
-		 * notification events with file handles or mount ids and it
-		 * cannot use unlimited queue/marks.
-		 */
-		if ((flags & FANOTIFY_ADMIN_INIT_FLAGS) ||
-		    !(flags & (FANOTIFY_FID_BITS | FAN_REPORT_MNT)))
-			return -EPERM;
+	/*
+	 * An unprivileged user can setup an fanotify group with limited
+	 * functionality - an unprivileged group is limited to notification
+	 * events with file handles or mount ids and it cannot use unlimited
+	 * queue/marks.
+	 */
+	if (((flags & FANOTIFY_ADMIN_INIT_FLAGS) ||
+	     !(flags & (FANOTIFY_FID_BITS | FAN_REPORT_MNT))) &&
+	    !capable(CAP_SYS_ADMIN))
+		return -EPERM;
 
+	if (!ns_capable_noaudit(&init_user_ns, CAP_SYS_ADMIN)) {
 		/*
 		 * Setting the internal flag FANOTIFY_UNPRIV on the group
 		 * prevents setting mount/filesystem marks on this group and
@@ -1635,14 +1606,6 @@ SYSCALL_DEFINE2(fanotify_init, unsigned int, flags, unsigned int, event_f_flags)
 #else
 	if (flags & ~FANOTIFY_INIT_FLAGS)
 #endif
-		return -EINVAL;
-
-	/*
-	 * A pidfd can only be returned for a thread-group leader; thus
-	 * FAN_REPORT_PIDFD and FAN_REPORT_TID need to remain mutually
-	 * exclusive.
-	 */
-	if ((flags & FAN_REPORT_PIDFD) && (flags & FAN_REPORT_TID))
 		return -EINVAL;
 
 	/* Don't allow mixing mnt events with inode events for now */
@@ -1690,36 +1653,29 @@ SYSCALL_DEFINE2(fanotify_init, unsigned int, flags, unsigned int, event_f_flags)
 	if (flags & FAN_NONBLOCK)
 		f_flags |= O_NONBLOCK;
 
-	/* fsnotify_alloc_group takes a ref.  Dropped in fanotify_release */
-	group = fsnotify_alloc_group(&fanotify_fsnotify_ops,
+	CLASS(fsnotify_group, group)(&fanotify_fsnotify_ops,
 				     FSNOTIFY_GROUP_USER);
-	if (IS_ERR(group)) {
+	/* fsnotify_alloc_group takes a ref.  Dropped in fanotify_release */
+	if (IS_ERR(group))
 		return PTR_ERR(group);
-	}
 
 	/* Enforce groups limits per user in all containing user ns */
 	group->fanotify_data.ucounts = inc_ucount(user_ns, current_euid(),
 						  UCOUNT_FANOTIFY_GROUPS);
-	if (!group->fanotify_data.ucounts) {
-		fd = -EMFILE;
-		goto out_destroy_group;
-	}
+	if (!group->fanotify_data.ucounts)
+		return -EMFILE;
 
 	group->fanotify_data.flags = flags | internal_flags;
 	group->memcg = get_mem_cgroup_from_mm(current->mm);
 	group->user_ns = get_user_ns(user_ns);
 
 	group->fanotify_data.merge_hash = fanotify_alloc_merge_hash();
-	if (!group->fanotify_data.merge_hash) {
-		fd = -ENOMEM;
-		goto out_destroy_group;
-	}
+	if (!group->fanotify_data.merge_hash)
+		return -ENOMEM;
 
 	group->overflow_event = fanotify_alloc_overflow_event();
-	if (unlikely(!group->overflow_event)) {
-		fd = -ENOMEM;
-		goto out_destroy_group;
-	}
+	if (unlikely(!group->overflow_event))
+		return -ENOMEM;
 
 	if (force_o_largefile())
 		event_f_flags |= O_LARGEFILE;
@@ -1738,8 +1694,7 @@ SYSCALL_DEFINE2(fanotify_init, unsigned int, flags, unsigned int, event_f_flags)
 		group->priority = FSNOTIFY_PRIO_PRE_CONTENT;
 		break;
 	default:
-		fd = -EINVAL;
-		goto out_destroy_group;
+		return -EINVAL;
 	}
 
 	BUILD_BUG_ON(!(FANOTIFY_ADMIN_INIT_FLAGS & FAN_UNLIMITED_QUEUE));
@@ -1750,27 +1705,16 @@ SYSCALL_DEFINE2(fanotify_init, unsigned int, flags, unsigned int, event_f_flags)
 	}
 
 	if (flags & FAN_ENABLE_AUDIT) {
-		fd = -EPERM;
 		if (!capable(CAP_AUDIT_WRITE))
-			goto out_destroy_group;
+			return -EPERM;
 	}
 
-	fd = get_unused_fd_flags(f_flags);
-	if (fd < 0)
-		goto out_destroy_group;
-
-	file = anon_inode_getfile_fmode("[fanotify]", &fanotify_fops, group,
-					f_flags, FMODE_NONOTIFY);
-	if (IS_ERR(file)) {
-		put_unused_fd(fd);
-		fd = PTR_ERR(file);
-		goto out_destroy_group;
-	}
-	fd_install(fd, file);
-	return fd;
-
-out_destroy_group:
-	fsnotify_destroy_group(group);
+	fd = FD_ADD(f_flags,
+		    anon_inode_getfile_fmode("[fanotify]", &fanotify_fops,
+					     group, f_flags,
+					     FMODE_NONOTIFY | FMODE_NOWAIT));
+	if (fd >= 0)
+		retain_and_null_ptr(group);
 	return fd;
 }
 
@@ -1878,7 +1822,7 @@ static int fanotify_events_supported(struct fsnotify_group *group,
 	/*
 	 * mount and sb marks are not allowed on kernel internal pseudo fs,
 	 * like pipe_mnt, because that would subscribe to events on all the
-	 * anonynous pipes in the system.
+	 * anonymous pipes in the system.
 	 *
 	 * SB_NOUSER covers all of the internal pseudo fs whose objects are not
 	 * exposed to user's mount namespace, but there are other SB_KERNMOUNT
@@ -1906,6 +1850,7 @@ static int do_fanotify_mark(int fanotify_fd, unsigned int flags, __u64 mask,
 {
 	struct inode *inode = NULL;
 	struct fsnotify_group *group;
+	struct file *file;
 	struct path path;
 	struct fan_fsid __fsid, *fsid = NULL;
 	struct user_namespace *user_ns = NULL;
@@ -1985,9 +1930,10 @@ static int do_fanotify_mark(int fanotify_fd, unsigned int flags, __u64 mask,
 		return -EBADF;
 
 	/* verify that this is indeed an fanotify instance */
-	if (unlikely(fd_file(f)->f_op != &fanotify_fops))
+	file = verify_file(fd_file(f), &fanotify_fops);
+	if (unlikely(!file))
 		return -EINVAL;
-	group = fd_file(f)->private_data;
+	group = file->private_data;
 
 	/* Only report mount events on mnt namespace */
 	if (FAN_GROUP_FLAG(group, FAN_REPORT_MNT)) {
@@ -2006,8 +1952,8 @@ static int do_fanotify_mark(int fanotify_fd, unsigned int flags, __u64 mask,
 	 * A user is allowed to setup sb/mount/mntns marks only if it is
 	 * capable in the user ns where the group was created.
 	 */
-	if (!ns_capable(group->user_ns, CAP_SYS_ADMIN) &&
-	    mark_type != FAN_MARK_INODE)
+	if (mark_type != FAN_MARK_INODE &&
+	    !ns_capable(group->user_ns, CAP_SYS_ADMIN))
 		return -EPERM;
 
 	/*
@@ -2072,6 +2018,15 @@ static int do_fanotify_mark(int fanotify_fd, unsigned int flags, __u64 mask,
 		if (ret)
 			goto path_put_and_out;
 	}
+
+	/* you can only watch an inode if you have read permissions on it */
+	ret = path_permission(&path, MAY_READ);
+	if (ret)
+		goto path_put_and_out;
+
+	ret = security_path_notify(&path, mask, obj_type);
+	if (ret)
+		goto path_put_and_out;
 
 	if (fid_mode) {
 		ret = fanotify_test_fsid(path.dentry, flags, &__fsid);

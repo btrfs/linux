@@ -11,6 +11,7 @@
 #include <linux/hid-debug.h>
 
 #include <linux/fb.h>
+#include <linux/hex.h>
 #include <linux/seq_file.h>
 #include <linux/debugfs.h>
 
@@ -98,6 +99,15 @@ static ssize_t picolcd_debug_eeprom_read(struct file *f, char __user *u,
 		ret = resp->raw_data[2];
 		if (ret > s)
 			ret = s;
+		/*
+		 * raw_data[2] is a device-supplied length; also clamp it to
+		 * what picolcd_raw_event() actually stored (raw_size), or a
+		 * hostile device overruns the raw_data[] buffer.
+		 */
+		if (ret > resp->raw_size - 3)
+			ret = resp->raw_size - 3;
+		if (ret < 0)
+			ret = 0;
 		if (copy_to_user(u, resp->raw_data+3, ret))
 			ret = -EFAULT;
 		else
@@ -643,10 +653,41 @@ void picolcd_debug_raw_event(struct picolcd_data *data,
 		u8 *raw_data, int size)
 {
 	char *buff;
+	int min_size = 1;
 
 #define BUFF_SZ 256
 	/* Avoid unnecessary overhead if debugfs is disabled */
 	if (list_empty(&hdev->debug_list))
+		return;
+
+	switch (report->id) {
+	case REPORT_ERROR_CODE:
+	case REPORT_KEY_STATE:
+	case REPORT_VERSION:
+	case REPORT_HOOK_VERSION:
+		min_size = 3;
+		break;
+	case REPORT_IR_DATA:
+		min_size = 2;
+		break;
+	case REPORT_EE_DATA:
+		min_size = 4;
+		break;
+	case REPORT_MEMORY:
+		if (data->addr_sz == 2 || data->addr_sz == 3)
+			min_size = data->addr_sz + 2;
+		break;
+	case REPORT_DEVID:
+		min_size = 6;
+		break;
+	case REPORT_SPLASH_SIZE:
+		min_size = 5;
+		break;
+	default:
+		break;
+	}
+
+	if (size < min_size)
 		return;
 
 	buff = kmalloc(BUFF_SZ, GFP_ATOMIC);
@@ -882,4 +923,3 @@ void picolcd_exit_devfs(struct picolcd_data *data)
 	debugfs_remove(dent);
 	mutex_destroy(&data->mutex_flash);
 }
-

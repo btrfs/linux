@@ -1980,7 +1980,7 @@ static int snd_korg1212_create(struct snd_card *card, struct pci_dev *pci)
 	__maybe_unused unsigned ioport_size;
 	__maybe_unused unsigned iomem2_size;
 	struct snd_korg1212 *korg1212 = card->private_data;
-	const struct firmware *dsp_code;
+	const struct firmware *dsp_code __free(firmware) = NULL;
 
 	err = pcim_enable_device(pci);
 	if (err < 0)
@@ -2039,19 +2039,6 @@ static int snd_korg1212_create(struct snd_card *card, struct pci_dev *pci)
 	if (!korg1212->iobase)
 		return -ENOMEM;
 
-	err = devm_request_irq(&pci->dev, pci->irq, snd_korg1212_interrupt,
-                          IRQF_SHARED,
-                          KBUILD_MODNAME, korg1212);
-
-        if (err) {
-		dev_err(&pci->dev, "korg1212: unable to grab IRQ %d\n", pci->irq);
-                return -EBUSY;
-        }
-
-        korg1212->irq = pci->irq;
-	card->sync_irq = korg1212->irq;
-	card->private_free = snd_korg1212_free;
-
 	pci_set_master(korg1212->pci);
 
         korg1212->statusRegPtr = (u32 __iomem *) (korg1212->iobase + STATUS_REG_OFFSET);
@@ -2096,6 +2083,16 @@ static int snd_korg1212_create(struct snd_card *card, struct pci_dev *pci)
 		return -ENOMEM;
 	korg1212->sharedBufferPtr = (struct KorgSharedBuffer *)korg1212->dma_shared->area;
 	korg1212->sharedBufferPhy = korg1212->dma_shared->addr;
+	err = devm_request_irq(&pci->dev, pci->irq, snd_korg1212_interrupt,
+			       IRQF_SHARED, KBUILD_MODNAME, korg1212);
+	if (err) {
+		dev_err(&pci->dev, "korg1212: unable to grab IRQ %d\n", pci->irq);
+		return -EBUSY;
+	}
+
+	korg1212->irq = pci->irq;
+	card->sync_irq = korg1212->irq;
+	card->private_free = snd_korg1212_free;
 
         K1212_DEBUG_PRINTK("K1212_DEBUG: Shared Buffer Area = 0x%p (0x%08lx), %d bytes\n", korg1212->sharedBufferPtr, korg1212->sharedBufferPhy, sizeof(struct KorgSharedBuffer));
 
@@ -2147,18 +2144,14 @@ static int snd_korg1212_create(struct snd_card *card, struct pci_dev *pci)
 
 	korg1212->dma_dsp = snd_devm_alloc_pages(&pci->dev, SNDRV_DMA_TYPE_DEV,
 						 dsp_code->size);
-	if (!korg1212->dma_dsp) {
-		release_firmware(dsp_code);
+	if (!korg1212->dma_dsp)
 		return -ENOMEM;
-	}
 
         K1212_DEBUG_PRINTK("K1212_DEBUG: DSP Code area = 0x%p (0x%08x) %d bytes [%s]\n",
 		   korg1212->dma_dsp->area, korg1212->dma_dsp->addr, dsp_code->size,
 		   stateName[korg1212->cardState]);
 
 	memcpy(korg1212->dma_dsp->area, dsp_code->data, dsp_code->size);
-
-	release_firmware(dsp_code);
 
 	rc = snd_korg1212_Send1212Command(korg1212, K1212_DB_RebootCard, 0, 0, 0, 0);
 
@@ -2220,7 +2213,7 @@ snd_korg1212_probe(struct pci_dev *pci,
 {
 	static int dev;
 	struct snd_korg1212 *korg1212;
-	struct snd_card *card;
+	struct snd_card *card __free(snd_card_free) = NULL;
 	int err;
 
 	if (dev >= SNDRV_CARDS) {
@@ -2238,7 +2231,7 @@ snd_korg1212_probe(struct pci_dev *pci,
 
 	err = snd_korg1212_create(card, pci);
 	if (err < 0)
-		goto error;
+		return err;
 
 	strscpy(card->driver, "korg1212");
 	strscpy(card->shortname, "korg1212");
@@ -2249,14 +2242,11 @@ snd_korg1212_probe(struct pci_dev *pci,
 
 	err = snd_card_register(card);
 	if (err < 0)
-		goto error;
+		return err;
 	pci_set_drvdata(pci, card);
+	card = NULL; /* probe succeeded, don't release as error */
 	dev++;
 	return 0;
-
- error:
-	snd_card_free(card);
-	return err;
 }
 
 static struct pci_driver korg1212_driver = {

@@ -202,6 +202,8 @@
 #define CESA_SA_SRAM_MSK			(2048 - 1)
 
 #define CESA_MAX_HASH_BLOCK_SIZE		64
+/* Largest hand-made hash padding: 0x80, zeroes, then the 64-bit length */
+#define CESA_HASH_MAX_PADDING_SIZE		(CESA_MAX_HASH_BLOCK_SIZE + 8)
 #define CESA_HASH_BLOCK_SIZE_MSK		(CESA_MAX_HASH_BLOCK_SIZE - 1)
 
 /**
@@ -403,27 +405,6 @@ struct mv_cesa_dev_dma {
 };
 
 /**
- * struct mv_cesa_dev - CESA device
- * @caps:	device capabilities
- * @regs:	device registers
- * @sram_size:	usable SRAM size
- * @lock:	device lock
- * @engines:	array of engines
- * @dma:	dma pools
- *
- * Structure storing CESA device information.
- */
-struct mv_cesa_dev {
-	const struct mv_cesa_caps *caps;
-	void __iomem *regs;
-	struct device *dev;
-	unsigned int sram_size;
-	spinlock_t lock;
-	struct mv_cesa_engine *engines;
-	struct mv_cesa_dev_dma *dma;
-};
-
-/**
  * struct mv_cesa_engine - CESA engine
  * @id:			engine id
  * @regs:		engine registers
@@ -436,6 +417,7 @@ struct mv_cesa_dev {
  * @zclk:		engine zclk
  * @max_req_len:	maximum chunk length (useful to create the TDMA chain)
  * @int_mask:		interrupt mask cache
+ * @cesa:		back-pointer to the parent CESA device
  * @pool:		memory pool pointing to the memory region reserved in
  *			SRAM
  * @queue:		fifo of the pending crypto requests
@@ -462,6 +444,7 @@ struct mv_cesa_engine {
 	struct clk *zclk;
 	size_t max_req_len;
 	u32 int_mask;
+	struct mv_cesa_dev *cesa;
 	struct gen_pool *pool;
 	struct crypto_queue queue;
 	atomic_t load;
@@ -469,6 +452,27 @@ struct mv_cesa_engine {
 	struct mv_cesa_tdma_chain chain_sw;
 	struct list_head complete_queue;
 	int irq;
+};
+
+/**
+ * struct mv_cesa_dev - CESA device
+ * @caps:	device capabilities
+ * @regs:	device registers
+ * @sram_size:	usable SRAM size
+ * @lock:	device lock
+ * @dma:	dma pools
+ * @engines:	array of engines
+ *
+ * Structure storing CESA device information.
+ */
+struct mv_cesa_dev {
+	const struct mv_cesa_caps *caps;
+	void __iomem *regs;
+	struct device *dev;
+	unsigned int sram_size;
+	spinlock_t lock;
+	struct mv_cesa_dev_dma *dma;
+	struct mv_cesa_engine engines[];
 };
 
 /**
@@ -512,12 +516,15 @@ struct mv_cesa_hash_ctx {
  * struct mv_cesa_hash_ctx - CESA hmac operation context
  * @base:	base context structure
  * @iv:		initialization vectors
+ * @outer:	software hash used to finish the outer hash when the engine
+ *		could not finalise the message itself
  *
  * HMAC context structure.
  */
 struct mv_cesa_hmac_ctx {
 	struct mv_cesa_ctx base;
 	__be32 iv[16];
+	struct crypto_shash *outer;
 };
 
 /**
@@ -580,9 +587,12 @@ struct mv_cesa_skcipher_req {
 /**
  * struct mv_cesa_ahash_std_req - standard hash request
  * @offset:	current operation offset
+ * @final_issued: the last operation of the last request (finalised by the
+ *		engine, or followed by the hand-made padding) has been started
  */
 struct mv_cesa_ahash_std_req {
 	unsigned int offset;
+	bool final_issued;
 };
 
 /**
@@ -607,6 +617,10 @@ struct mv_cesa_ahash_dma_req {
  * @src_nents:		number of entries in the scatterlist
  * @last_req:		define whether the current operation is the last one
  *			or not
+ * @hmac:		HMAC request: manual padding must account for the ipad
+ *			block and the outer hash is finished in software
+ * @sw_outer:		the driver padded the last request by hand, so the
+ *			engine did not apply the HMAC outer hash
  * @state:		hash state
  */
 struct mv_cesa_ahash_req {
@@ -622,6 +636,8 @@ struct mv_cesa_ahash_req {
 	int src_nents;
 	bool last_req;
 	bool algo_le;
+	bool hmac;
+	bool sw_outer;
 	u32 state[8];
 };
 

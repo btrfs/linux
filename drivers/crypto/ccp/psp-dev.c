@@ -109,7 +109,7 @@ static struct psp_device *psp_alloc_struct(struct sp_device *sp)
 	struct device *dev = sp->dev;
 	struct psp_device *psp;
 
-	psp = devm_kzalloc(dev, sizeof(*psp), GFP_KERNEL);
+	psp = devm_kzalloc_obj(dev, *psp);
 	if (!psp)
 		return NULL;
 
@@ -207,19 +207,19 @@ static int psp_init(struct psp_device *psp)
 	if (!psp_check_tee_support(psp)) {
 		ret = tee_dev_init(psp);
 		if (ret)
-			return ret;
+			goto e_sev;
 	}
 
 	if (!psp_check_sfs_support(psp)) {
 		ret = sfs_dev_init(psp);
 		if (ret)
-			return ret;
+			goto e_tee;
 	}
 
 	if (psp->vdata->platform_access) {
 		ret = platform_access_dev_init(psp);
 		if (ret)
-			return ret;
+			goto e_sfs;
 	}
 
 	/* dbc must come after platform access as it tests the feature */
@@ -227,15 +227,28 @@ static int psp_init(struct psp_device *psp)
 	    psp->capability.dbc_thru_ext) {
 		ret = dbc_dev_init(psp);
 		if (ret)
-			return ret;
+			goto e_platform_access;
 	}
 
 	/* HSTI uses platform access on some systems. */
 	ret = psp_init_hsti(psp);
 	if (ret)
-		return ret;
+		goto e_dbc;
 
 	return 0;
+
+e_dbc:
+	dbc_dev_destroy(psp);
+e_platform_access:
+	platform_access_dev_destroy(psp);
+e_sfs:
+	sfs_dev_destroy(psp);
+e_tee:
+	tee_dev_destroy(psp);
+e_sev:
+	sev_dev_destroy(psp);
+
+	return ret;
 }
 
 int psp_dev_init(struct sp_device *sp)
@@ -316,15 +329,15 @@ void psp_dev_destroy(struct sp_device *sp)
 	if (!psp)
 		return;
 
-	sev_dev_destroy(psp);
-
-	tee_dev_destroy(psp);
-
-	sfs_dev_destroy(psp);
-
 	dbc_dev_destroy(psp);
 
 	platform_access_dev_destroy(psp);
+
+	sfs_dev_destroy(psp);
+
+	tee_dev_destroy(psp);
+
+	sev_dev_destroy(psp);
 
 	sp_free_psp_irq(sp, psp);
 
@@ -349,6 +362,17 @@ struct psp_device *psp_get_master_device(void)
 	struct sp_device *sp = sp_get_psp_master_device();
 
 	return sp ? sp->psp_data : NULL;
+}
+
+int psp_restore(struct sp_device *sp)
+{
+	struct psp_device *psp = sp->psp_data;
+	int ret = 0;
+
+	if (psp->tee_data)
+		ret = tee_restore(psp);
+
+	return ret;
 }
 
 void psp_pci_init(void)

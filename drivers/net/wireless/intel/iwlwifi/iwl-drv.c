@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: GPL-2.0 OR BSD-3-Clause
 /*
- * Copyright (C) 2005-2014, 2018-2025 Intel Corporation
+ * Copyright (C) 2005-2014, 2018-2026 Intel Corporation
  * Copyright (C) 2013-2015 Intel Mobile Communications GmbH
  * Copyright (C) 2016-2017 Intel Deutschland GmbH
  */
@@ -16,10 +16,12 @@
 #include "iwl-trans.h"
 #include "iwl-op-mode.h"
 #include "iwl-agn-hw.h"
+#include "fw/regulatory.h"
 #include "fw/img.h"
 #include "iwl-dbg-tlv.h"
 #include "iwl-config.h"
 #include "iwl-modparams.h"
+#include "iwl-prph.h"
 #include "fw/api/alive.h"
 #include "fw/api/mac.h"
 #include "fw/api/mac-cfg.h"
@@ -133,6 +135,7 @@ static void iwl_dealloc_ucode(struct iwl_drv *drv)
 	kfree(drv->fw.dbg.mem_tlv);
 	kfree(drv->fw.iml);
 	kfree(drv->fw.ucode_capa.cmd_versions);
+	kfree(drv->fw.ucode_capa.cmd_bios_tables);
 	kfree(drv->fw.phy_integration_ver);
 	kfree(drv->trans->dbg.pc_data);
 	drv->trans->dbg.pc_data = NULL;
@@ -142,6 +145,7 @@ static void iwl_dealloc_ucode(struct iwl_drv *drv)
 
 	for (i = 0; i < IWL_UCODE_TYPE_MAX; i++)
 		iwl_free_fw_img(drv, drv->fw.img + i);
+	iwl_free_fw_img(drv, &drv->fw.fseq);
 
 	/* clear the data for the aborted load case */
 	memset(&drv->fw, 0, sizeof(drv->fw));
@@ -177,9 +181,10 @@ static inline char iwl_drv_get_step(int step)
 	return 'a' + step;
 }
 
-static bool iwl_drv_is_wifi7_supported(struct iwl_trans *trans)
+bool iwl_drv_is_wifi7_supported(struct iwl_trans *trans)
 {
-	return CSR_HW_RFID_TYPE(trans->info.hw_rf_id) >= IWL_CFG_RF_TYPE_FM;
+	return trans->mac_cfg->device_family >= IWL_DEVICE_FAMILY_BZ &&
+	       CSR_HW_RFID_TYPE(trans->info.hw_rf_id) >= IWL_CFG_RF_TYPE_FM;
 }
 
 const char *iwl_drv_get_fwname_pre(struct iwl_trans *trans, char *buf)
@@ -347,8 +352,6 @@ static int iwl_request_firmware(struct iwl_drv *drv, bool first)
 
 	if (first)
 		drv->fw_index = ucode_api_max;
-	else if (drv->fw_index == ENCODE_CORE_AS_API(99))
-		drv->fw_index = 101; /* last API-scheme number below core 99 */
 	else
 		drv->fw_index--;
 
@@ -427,7 +430,9 @@ struct iwl_firmware_pieces {
 	size_t dbg_trigger_tlv_len[FW_DBG_TRIGGER_MAX];
 	struct iwl_fw_dbg_mem_seg_tlv *dbg_mem_tlv;
 	size_t n_mem_tlv;
-	u32 major;
+	struct {
+		u32 major, minor;
+	} fseq_ver;
 };
 
 static void alloc_sec_data(struct iwl_firmware_pieces *pieces,
@@ -491,13 +496,16 @@ static void set_sec_offset(struct iwl_firmware_pieces *pieces,
  * Gets uCode section from tlv.
  */
 static int iwl_store_ucode_sec(struct fw_img_parsing *img,
-			       const void *data, int size)
+			       const void *data, size_t size)
 {
 	struct fw_sec *sec;
 	const struct fw_sec_parsing *sec_parse;
 	size_t alloc_size;
 
 	if (WARN_ON(!img || !data))
+		return -EINVAL;
+
+	if (size < sizeof(sec_parse->offset))
 		return -EINVAL;
 
 	sec_parse = (const struct fw_sec_parsing *)data;
@@ -802,7 +810,9 @@ static int iwl_parse_tlv_firmware(struct iwl_drv *drv,
 	char buildstr[25];
 	u32 build, paging_mem_size;
 	int num_of_cpus;
+	bool internal_fseq = false;
 	bool usniffer_req = false;
+	size_t aligned_tlv_len;
 
 	if (len < sizeof(*ucode)) {
 		IWL_ERR(drv, "uCode has invalid length: %zd\n", len);
@@ -851,8 +861,16 @@ static int iwl_parse_tlv_firmware(struct iwl_drv *drv,
 				len, tlv_len);
 			return -EINVAL;
 		}
-		len -= ALIGN(tlv_len, 4);
-		data += sizeof(*tlv) + ALIGN(tlv_len, 4);
+
+		aligned_tlv_len = ALIGN(tlv_len, 4);
+		if (len < aligned_tlv_len) {
+			IWL_ERR(drv, "invalid aligned TLV len: %zd/%zu\n",
+				len, aligned_tlv_len);
+			return -EINVAL;
+		}
+
+		len -= aligned_tlv_len;
+		data += sizeof(*tlv) + aligned_tlv_len;
 
 		switch (tlv_type) {
 		case IWL_UCODE_TLV_INST:
@@ -1069,19 +1087,19 @@ static int iwl_parse_tlv_firmware(struct iwl_drv *drv,
 			break;
 		case IWL_UCODE_TLV_FW_VERSION: {
 			const __le32 *ptr = (const void *)tlv_data;
-			u32 minor;
+			u32 major, minor;
 			u8 local_comp;
 
 			if (tlv_len != sizeof(u32) * 3)
 				goto invalid_tlv_len;
 
-			pieces->major = le32_to_cpup(ptr++);
+			major = le32_to_cpup(ptr++);
 			minor = le32_to_cpup(ptr++);
 			local_comp = le32_to_cpup(ptr);
 
 			snprintf(drv->fw.fw_version,
 				 sizeof(drv->fw.fw_version),
-				 "%u.%08x.%u %s", pieces->major, minor,
+				 "%u.%08x.%u %s", major, minor,
 				 local_comp, iwl_reduced_fw_name(drv));
 			break;
 			}
@@ -1090,10 +1108,17 @@ static int iwl_parse_tlv_firmware(struct iwl_drv *drv,
 			const struct iwl_fw_dbg_dest_tlv_v1 *dest_v1 = NULL;
 			u8 mon_mode;
 
+			if (tlv_len < sizeof(*pieces->dbg_dest_ver))
+				goto invalid_tlv_len;
+
 			pieces->dbg_dest_ver = (const u8 *)tlv_data;
 			if (*pieces->dbg_dest_ver == 1) {
+				if (tlv_len < sizeof(*dest))
+					goto invalid_tlv_len;
 				dest = (const void *)tlv_data;
 			} else if (*pieces->dbg_dest_ver == 0) {
+				if (tlv_len < sizeof(*dest_v1))
+					goto invalid_tlv_len;
 				dest_v1 = (const void *)tlv_data;
 			} else {
 				IWL_ERR(drv,
@@ -1293,9 +1318,37 @@ static int iwl_parse_tlv_firmware(struct iwl_drv *drv,
 
 			if (tlv_len != sizeof(*fseq_ver))
 				goto invalid_tlv_len;
-			IWL_DEBUG_INFO(drv, "TLV_FW_FSEQ_VERSION: %.32s\n",
-				       fseq_ver->version);
+			internal_fseq = true;
+			IWL_DEBUG_INFO(drv,
+				       "TLV_FW_FSEQ_VERSION: %.32s (sha1: %.20s)\n",
+				       fseq_ver->version, fseq_ver->sha1);
 			}
+			break;
+		case IWL_UCODE_TLV_FSEQ_BIN_VERSION:
+			if (tlv_len == sizeof(struct iwl_fw_fseq_bin_version_v1)) {
+				const struct iwl_fw_fseq_bin_version_v1 *fseq;
+
+				fseq = (const void *)tlv_data;
+				pieces->fseq_ver.major = le32_to_cpu(fseq->major);
+				pieces->fseq_ver.minor = le32_to_cpu(fseq->minor);
+			} else if (tlv_len == sizeof(struct iwl_fw_fseq_bin_version)) {
+				const struct iwl_fw_fseq_bin_version *fseq;
+				u32 cnvi_id = drv->trans->info.hw_cnv_id;
+				u32 mac_id = CNVI_AUX_MISC_CHIP_PROD_TYPE(cnvi_id);
+				u32 fseq_cnvi_id;
+
+				fseq = (const void *)tlv_data;
+				fseq_cnvi_id = le32_to_cpu(fseq->cnvi_id);
+				if (mac_id == CNVI_AUX_MISC_CHIP_PROD_TYPE(fseq_cnvi_id)) {
+					pieces->fseq_ver.major =
+						le32_to_cpu(fseq->major);
+					pieces->fseq_ver.minor =
+						le32_to_cpu(fseq->minor);
+				}
+			} else {
+				goto invalid_tlv_len;
+			}
+			internal_fseq = true;
 			break;
 		case IWL_UCODE_TLV_FW_NUM_STATIONS:
 			if (tlv_len != sizeof(u32))
@@ -1314,7 +1367,7 @@ static int iwl_parse_tlv_firmware(struct iwl_drv *drv,
 			if (tlv_len != sizeof(u32))
 				goto invalid_tlv_len;
 			if (le32_to_cpup((const __le32 *)tlv_data) >
-			    IWL_FW_MAX_LINK_ID + 1) {
+			    IWL_FW_MAX_LINKS) {
 				IWL_ERR(drv,
 					"%d is an invalid number of links\n",
 					le32_to_cpup((const __le32 *)tlv_data));
@@ -1327,6 +1380,18 @@ static int iwl_parse_tlv_firmware(struct iwl_drv *drv,
 			if (tlv_len != sizeof(u32))
 				goto invalid_tlv_len;
 			capa->num_beacons =
+				le32_to_cpup((const __le32 *)tlv_data);
+			break;
+		case IWL_UCODE_TLV_FW_NUM_MCAST_KEY_ENTRIES:
+			if (tlv_len != sizeof(u32))
+				goto invalid_tlv_len;
+			capa->num_mcast_key_entries =
+				le32_to_cpup((const __le32 *)tlv_data);
+			break;
+		case IWL_UCODE_TLV_FW_NAN_MAX_CHAN_SWITCH_TIME:
+			if (tlv_len != sizeof(u32))
+				goto invalid_tlv_len;
+			capa->nan_max_chan_switch_time =
 				le32_to_cpup((const __le32 *)tlv_data);
 			break;
 		case IWL_UCODE_TLV_UMAC_DEBUG_ADDRS: {
@@ -1426,6 +1491,26 @@ static int iwl_parse_tlv_firmware(struct iwl_drv *drv,
 				return -ENOMEM;
 			drv->fw.pnvm_size = tlv_len;
 			break;
+		case IWL_UCODE_TLV_CMD_BIOS_TABLE:
+			if (tlv_len % sizeof(struct iwl_fw_cmd_bios_table)) {
+				IWL_ERR(drv,
+					"Invalid length for command bios table: %u\n",
+					tlv_len);
+				return -EINVAL;
+			}
+
+			if (capa->cmd_bios_tables) {
+				IWL_ERR(drv, "Duplicate TLV type 0x%02X detected\n",
+					tlv_type);
+				return -EINVAL;
+			}
+			capa->cmd_bios_tables = kmemdup(tlv_data, tlv_len,
+							GFP_KERNEL);
+			if (!capa->cmd_bios_tables)
+				return -ENOMEM;
+			capa->n_cmd_bios_tables =
+				tlv_len / sizeof(struct iwl_fw_cmd_bios_table);
+			break;
 		default:
 			IWL_DEBUG_INFO(drv, "unknown TLV: %d\n", tlv_type);
 			break;
@@ -1437,6 +1522,20 @@ static int iwl_parse_tlv_firmware(struct iwl_drv *drv,
 		IWL_ERR(drv,
 			"user selected to work with usniffer but usniffer image isn't available in ucode package\n");
 		return -EINVAL;
+	}
+
+	if (fw_has_capa(capa, IWL_UCODE_TLV_CAPA_EXT_FSEQ_IMAGE_MANDATORY)) {
+		if (!fw_has_capa(capa, IWL_UCODE_TLV_CAPA_EXT_FSEQ_IMAGE_SUPPORT)) {
+			IWL_ERR(drv,
+				"firmware advertises mandatory external FSEQ without external FSEQ support\n");
+			return -EINVAL;
+		}
+
+		if (internal_fseq) {
+			IWL_ERR(drv,
+				"firmware advertises mandatory external FSEQ with internal FSEQ\n");
+			return -EINVAL;
+		}
 	}
 
 	if (len) {
@@ -1459,7 +1558,7 @@ static int iwl_alloc_ucode_mem(struct fw_img *out, struct fw_img_parsing *img)
 {
 	struct fw_desc *sec;
 
-	sec = kcalloc(img->sec_counter, sizeof(*sec), GFP_KERNEL);
+	sec = kzalloc_objs(*sec, img->sec_counter);
 	if (!sec)
 		return -ENOMEM;
 
@@ -1589,7 +1688,184 @@ static void _iwl_op_mode_stop(struct iwl_drv *drv)
 	}
 }
 
-#define IWL_MLD_SUPPORTED_FW_VERSION 97
+static int iwl_drv_load_fseq_image(struct iwl_trans *trans, struct iwl_fw *fw,
+				   struct iwl_firmware_pieces *pieces)
+	__context_unsafe("FIXME: the CNVR_AUX_MISC_CHIP access might be broken")
+{
+	bool mandatory_fseq = fw_has_capa(&fw->ucode_capa,
+					  IWL_UCODE_TLV_CAPA_EXT_FSEQ_IMAGE_MANDATORY);
+	u32 fseq_major = pieces->fseq_ver.major;
+	u32 fseq_minor = pieces->fseq_ver.minor;
+	struct fw_img_parsing fseq_pieces = {};
+	const struct iwl_fseq_file *fseq;
+	const struct iwl_ucode_tlv *tlv;
+	const struct firmware *fseq_fw;
+	u32 tlv_len, tlv_type, len;
+	const u8 *tlv_data, *data;
+	u32 cnvi_id, cnvr_id;
+	u32 aligned_tlv_len;
+	char filename[100];
+	u32 pdgc = 0;
+	int err;
+
+#define FSEQ_ID(v, extra)	((extra) << 16 | \
+				 CNVI_AUX_MISC_CHIP_MAC_STEP(v) << 12 | \
+				 CNVI_AUX_MISC_CHIP_PROD_TYPE(v))
+
+	cnvi_id = trans->info.hw_cnv_id;
+	cnvr_id = iwl_trans_read_prph_no_grab(trans, CNVR_AUX_MISC_CHIP);
+	/* some platforms with SC need differentiation */
+	if (trans->mac_cfg->device_family == IWL_DEVICE_FAMILY_SC)
+		iwl_bios_get_pdgc(trans, &pdgc);
+	scnprintf(filename, sizeof(filename), IWL_FSEQ_FILE,
+		  FSEQ_ID(cnvi_id, pdgc), FSEQ_ID(cnvr_id, 0));
+
+	err = mandatory_fseq ?
+		request_firmware(&fseq_fw, filename, trans->dev) :
+		firmware_request_nowarn(&fseq_fw, filename, trans->dev);
+	if (err)
+		return mandatory_fseq ? -ENOENT : 0;
+
+	if (fseq_fw->size < sizeof(*fseq)) {
+		IWL_ERR(trans, "invalid FSEQ file size\n");
+		err = -EINVAL;
+		goto out;
+	}
+
+	fseq = (const void *)fseq_fw->data;
+
+	if (memcmp(fseq->magic, IWL_FSEQ_MAGIC, sizeof(fseq->magic))) {
+		IWL_ERR(trans, "invalid image magic\n");
+		err = -EINVAL;
+		goto out;
+	}
+
+	if (le32_to_cpu(fseq->bt_len) > 10 * 1024 * 1024 ||
+	    le32_to_cpu(fseq->wifi_len) > 10 * 1024 * 1024 ||
+	    fseq_fw->size < sizeof(*fseq) +
+			    le32_to_cpu(fseq->bt_len) +
+			    le32_to_cpu(fseq->wifi_len)) {
+		IWL_ERR(trans, "invalid image sizes or file size\n");
+		err = -EINVAL;
+		goto out;
+	}
+
+	len = le32_to_cpu(fseq->wifi_len);
+	data = fseq->data + le32_to_cpu(fseq->bt_len);
+
+	while (len >= sizeof(*tlv)) {
+		len -= sizeof(*tlv);
+
+		tlv = (const void *)data;
+		tlv_len = le32_to_cpu(tlv->length);
+		tlv_type = le32_to_cpu(tlv->type);
+		tlv_data = tlv->data;
+
+		if (len < tlv_len) {
+			IWL_ERR(trans, "invalid TLV len: %u/%u\n",
+				len, tlv_len);
+			err = -EINVAL;
+			goto out;
+		}
+
+		aligned_tlv_len = ALIGN(tlv_len, 4);
+		if (len < aligned_tlv_len) {
+			IWL_ERR(trans, "invalid aligned TLV len: %u/%u\n",
+				len, aligned_tlv_len);
+			err = -EINVAL;
+			goto out;
+		}
+
+		len -= aligned_tlv_len;
+		data += sizeof(*tlv) + aligned_tlv_len;
+
+		switch (tlv_type) {
+		case IWL_UCODE_TLV_SEC_RT:
+			iwl_store_ucode_sec(&fseq_pieces, tlv_data, tlv_len);
+			break;
+		case IWL_UCODE_TLV_FW_FSEQ_VERSION: {
+			const struct {
+				u8 version[32];
+				u8 sha1[20];
+			} *fseq_ver = (const void *)tlv_data;
+
+			if (tlv_len != sizeof(*fseq_ver))
+				goto invalid_tlv_len;
+			IWL_INFO(trans, "External FSEQ Version: %.32s\n",
+				 fseq_ver->version);
+			}
+			break;
+		case IWL_UCODE_TLV_FSEQ_BIN_VERSION:
+			if (tlv_len == sizeof(struct iwl_fw_fseq_bin_version_v1)) {
+				const struct iwl_fw_fseq_bin_version_v1 *ver;
+
+				ver = (const void *)tlv_data;
+				fseq_major = le32_to_cpu(ver->major);
+				fseq_minor = le32_to_cpu(ver->minor);
+			} else if (tlv_len == sizeof(struct iwl_fw_fseq_bin_version)) {
+				u32 mac_id = CNVI_AUX_MISC_CHIP_PROD_TYPE(cnvi_id);
+				const struct iwl_fw_fseq_bin_version *ver;
+				u32 fseq_cnvi_id;
+
+				ver = (const void *)tlv_data;
+				fseq_cnvi_id = le32_to_cpu(ver->cnvi_id);
+				if (mac_id != CNVI_AUX_MISC_CHIP_PROD_TYPE(fseq_cnvi_id)) {
+					IWL_ERR(trans,
+						"Invalid FSEQ MAC ID (0x%x vs 0x%x)\n",
+						mac_id,
+						CNVI_AUX_MISC_CHIP_PROD_TYPE(fseq_cnvi_id));
+					err = -EINVAL;
+					goto out;
+				}
+				fseq_major = le32_to_cpu(ver->major);
+				fseq_minor = le32_to_cpu(ver->minor);
+			} else {
+				goto invalid_tlv_len;
+			}
+			break;
+		default:
+			IWL_DEBUG_INFO(trans, "unknown FSEQ image TLV: %d\n",
+				       tlv_type);
+			break;
+		}
+	}
+
+	if (len) {
+		IWL_ERR(trans, "bad FSEQ image parsing remainder: %u\n", len);
+		iwl_print_hex_dump(trans, IWL_DL_FW, data, len);
+		err = -EINVAL;
+		goto out;
+	}
+
+	if (!fseq_pieces.sec_counter) {
+		IWL_ERR(trans, "FSEQ image file without sections\n");
+		err = -EINVAL;
+		goto out;
+	}
+
+	/* always use the external image when it is mandatory, otherwise only
+	 * if major version differs or minor is newer
+	 */
+	if (!mandatory_fseq && fseq_major == pieces->fseq_ver.major &&
+	    fseq_minor <= pieces->fseq_ver.minor) {
+		err = 0;
+		goto out;
+	}
+
+	IWL_INFO(trans, "Using external FSEQ %.16s\n", fseq->version);
+
+	err = iwl_alloc_ucode_mem(&fw->fseq, &fseq_pieces);
+	goto out;
+
+ invalid_tlv_len:
+	err = -EINVAL;
+	IWL_ERR(trans, "TLV %d has invalid size: %u\n", tlv_type, tlv_len);
+	iwl_print_hex_dump(trans, IWL_DL_FW, tlv_data, tlv_len);
+ out:
+	kfree(fseq_pieces.sec);
+	release_firmware(fseq_fw);
+	return err;
+}
 
 /*
  * iwl_req_fw_callback - callback when firmware was loaded
@@ -1599,7 +1875,7 @@ static void _iwl_op_mode_stop(struct iwl_drv *drv)
  */
 static void iwl_req_fw_callback(const struct firmware *ucode_raw, void *context)
 {
-	unsigned int min_core, max_core, loaded_core;
+	int min_core, max_core, loaded_core;
 	struct iwl_drv *drv = context;
 	struct iwl_fw *fw = &drv->fw;
 	const struct iwl_ucode_header *ucode;
@@ -1621,10 +1897,11 @@ static void iwl_req_fw_callback(const struct firmware *ucode_raw, void *context)
 	fw->ucode_capa.n_scan_channels = IWL_DEFAULT_SCAN_CHANNELS;
 	fw->ucode_capa.num_stations = IWL_STATION_COUNT_MAX;
 	fw->ucode_capa.num_beacons = 1;
+	fw->ucode_capa.num_mcast_key_entries = 2;
 	/* dump all fw memory areas by default */
 	fw->dbg.dump_mask = 0xffffffff;
 
-	pieces = kzalloc(sizeof(*pieces), GFP_KERNEL);
+	pieces = kzalloc_obj(*pieces);
 	if (!pieces)
 		goto out_free_fw;
 
@@ -1678,7 +1955,7 @@ static void iwl_req_fw_callback(const struct firmware *ucode_raw, void *context)
 	if (loaded_core < min_core || loaded_core > max_core) {
 		IWL_ERR(drv,
 			"Driver unable to support your firmware API. "
-			"Driver supports FW core %u..%u, firmware is %u.\n",
+			"Driver supports FW core %d..%d, firmware is %d.\n",
 			min_core, max_core, loaded_core);
 		goto try_again;
 	}
@@ -1843,6 +2120,11 @@ static void iwl_req_fw_callback(const struct firmware *ucode_raw, void *context)
 	/* We have our copies now, allow OS release its copies */
 	release_firmware(ucode_raw);
 
+	if (fw_has_capa(&fw->ucode_capa,
+			IWL_UCODE_TLV_CAPA_EXT_FSEQ_IMAGE_SUPPORT) &&
+	    iwl_drv_load_fseq_image(drv->trans, fw, pieces))
+		goto out_unbind;
+
 	iwl_dbg_tlv_load_bin(drv->trans->dev, drv->trans);
 
 	mutex_lock(&iwlwifi_opmode_table_mtx);
@@ -1859,17 +2141,8 @@ static void iwl_req_fw_callback(const struct firmware *ucode_raw, void *context)
 	}
 
 #if IS_ENABLED(CONFIG_IWLMLD)
-	if (pieces->major >= IWL_MLD_SUPPORTED_FW_VERSION &&
-	    iwl_drv_is_wifi7_supported(drv->trans))
+	if (iwl_drv_is_wifi7_supported(drv->trans))
 		op = &iwlwifi_opmode_table[MLD_OP_MODE];
-#else
-	if (pieces->major >= IWL_MLD_SUPPORTED_FW_VERSION &&
-	    iwl_drv_is_wifi7_supported(drv->trans)) {
-		IWL_ERR(drv,
-			"IWLMLD needs to be compiled to support this firmware\n");
-		mutex_unlock(&iwlwifi_opmode_table_mtx);
-		goto out_unbind;
-	}
 #endif
 
 	IWL_INFO(drv, "loaded firmware version %s op_mode %s\n",
@@ -1926,7 +2199,7 @@ struct iwl_drv *iwl_drv_start(struct iwl_trans *trans)
 	struct iwl_drv *drv;
 	int ret;
 
-	drv = kzalloc(sizeof(*drv), GFP_KERNEL);
+	drv = kzalloc_obj(*drv);
 	if (!drv) {
 		ret = -ENOMEM;
 		goto err;
@@ -2003,8 +2276,6 @@ void iwl_drv_stop(struct iwl_drv *drv)
 	mutex_unlock(&iwlwifi_opmode_table_mtx);
 
 #ifdef CONFIG_IWLWIFI_DEBUGFS
-	iwl_trans_debugfs_cleanup(drv->trans);
-
 	debugfs_remove_recursive(drv->dbgfs_drv);
 #endif
 
