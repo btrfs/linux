@@ -4533,6 +4533,16 @@ end:
 	return ret;
 }
 
+static bool chunk_limit_min_filter(const struct btrfs_balance_args *bargs, u32 count)
+{
+	/*
+	 * The single-value limit shares storage with limit_min, so only the
+	 * range filter has a meaningful minimum.
+	 */
+	return (bargs->flags & BTRFS_BALANCE_ARGS_LIMIT_RANGE) &&
+	       count < bargs->limit_min;
+}
+
 static int __btrfs_balance(struct btrfs_fs_info *fs_info)
 {
 	struct btrfs_balance_control *bctl = fs_info->balance_ctl;
@@ -4673,16 +4683,19 @@ again:
 			goto loop;
 		}
 
-		/*
-		 * Apply limit_min filter, no need to check if the LIMITS
-		 * filter is used, limit_min is 0 by default
-		 */
-		if (((chunk_type & BTRFS_BLOCK_GROUP_DATA) &&
-					count_data < bctl->data.limit_min)
-				|| ((chunk_type & BTRFS_BLOCK_GROUP_METADATA) &&
-					count_meta < bctl->meta.limit_min)
-				|| ((chunk_type & BTRFS_BLOCK_GROUP_SYSTEM) &&
-					count_sys < bctl->sys.limit_min)) {
+		/* Apply limit_min filter for each type */
+		if ((chunk_type & BTRFS_BLOCK_GROUP_DATA) &&
+		    chunk_limit_min_filter(&bctl->data, count_data)) {
+			mutex_unlock(&fs_info->reclaim_bgs_lock);
+			goto loop;
+		}
+		if ((chunk_type & BTRFS_BLOCK_GROUP_METADATA) &&
+		    chunk_limit_min_filter(&bctl->meta, count_meta)) {
+			mutex_unlock(&fs_info->reclaim_bgs_lock);
+			goto loop;
+		}
+		if ((chunk_type & BTRFS_BLOCK_GROUP_SYSTEM) &&
+		    chunk_limit_min_filter(&bctl->sys, count_sys)) {
 			mutex_unlock(&fs_info->reclaim_bgs_lock);
 			goto loop;
 		}
