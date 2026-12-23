@@ -2673,7 +2673,7 @@ static noinline_for_stack int scrub_chunk(struct scrub_ctx *sctx,
 		update_scrub_stripe_len(fs_info, map, &sctx->stripes[i]);
 
 	for (i = 0; i < map->num_stripes; ++i) {
-		if (map->stripes[i].dev->bdev == scrub_dev->bdev &&
+		if (map->stripes[i].dev == scrub_dev &&
 		    map->stripes[i].physical == dev_offset) {
 			ret = scrub_stripe(sctx, bg, map, scrub_dev, i);
 			if (ret)
