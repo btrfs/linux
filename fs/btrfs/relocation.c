@@ -180,6 +180,7 @@ struct reloc_control {
 	bool found_file_extent;
 
 	refcount_t refs;
+	struct completion reloc_done;
 };
 
 static struct reloc_control *get_reloc_control(struct btrfs_fs_info *fs_info)
@@ -212,22 +213,32 @@ static noinline_for_stack void free_reloc_roots(struct list_head *list)
 static void put_reloc_control(struct reloc_control *rc)
 {
 	if (refcount_dec_and_test(&rc->refs)) {
-		struct mapping_node *node, *tmp;
-
 		if (rc->extent_root)
 			ASSERT(rc->extent_root->fs_info->reloc_ctl != rc);
-
-		free_reloc_roots(&rc->reloc_roots);
-		rbtree_postorder_for_each_entry_safe(node, tmp,
-						     &rc->reloc_root_tree.rb_root,
-						     rb_node)
-			kfree(node);
-
-		if (rc->block_group)
-			btrfs_put_block_group(rc->block_group);
-
-		kfree(rc);
+		complete(&rc->reloc_done);
 	}
+}
+
+static void destroy_reloc_control(struct reloc_control *rc)
+{
+	struct mapping_node *node, *tmp;
+
+	wait_for_completion(&rc->reloc_done);
+	ASSERT(refcount_read(&rc->refs) == 0);
+
+	free_reloc_roots(&rc->reloc_roots);
+	rbtree_postorder_for_each_entry_safe(node, tmp,
+					     &rc->reloc_root_tree.rb_root,
+					     rb_node)
+		kfree(node);
+
+	if (rc->block_group)
+		btrfs_put_block_group(rc->block_group);
+
+	if (rc->data_inode)
+		iput(rc->data_inode);
+
+	kfree(rc);
 }
 
 /* Helper to delete the 'address of tree root -> reloc tree' mapping. */
@@ -2033,7 +2044,7 @@ out:
 	 * do the reloc_dirty_list afterwards.  Meanwhile the root->reloc_root
 	 * will be cleaned up on unmount.
 	 *
-	 * The remaining nodes will be cleaned up by put_reloc_control().
+	 * The remaining nodes will be cleaned up by destroy_reloc_control().
 	 */
 	return ret;
 }
@@ -3958,6 +3969,7 @@ static struct reloc_control *alloc_reloc_control(struct btrfs_fs_info *fs_info)
 	spin_lock_init(&rc->reloc_root_tree.lock);
 	btrfs_extent_io_tree_init(fs_info, &rc->processed_blocks, IO_TREE_RELOC_BLOCKS);
 	refcount_set(&rc->refs, 1);
+	init_completion(&rc->reloc_done);
 
 	return rc;
 }
@@ -5504,7 +5516,7 @@ int btrfs_relocate_block_group(struct btrfs_fs_info *fs_info, u64 group_start,
 	}
 
 	rc->extent_root = extent_root;
-	/* Block group ref now owned by rc, put_reloc_control() will drop it. */
+	/* Block group ref now owned by rc, destroy_reloc_control() will drop it. */
 	rc->block_group = bg;
 
 	ret = reloc_chunk_start(fs_info);
@@ -5580,12 +5592,14 @@ out:
 		clear_bit(BLOCK_GROUP_FLAG_RELOCATING, &rc->block_group->runtime_flags);
 	if (ret && bg_is_ro)
 		btrfs_dec_block_group_ro(rc->block_group);
-	if (!btrfs_fs_incompat(fs_info, REMAP_TREE))
-		iput(rc->data_inode);
 	btrfs_free_path(path);
+	put_reloc_control(rc);
+	destroy_reloc_control(rc);
 	reloc_chunk_end(fs_info);
+	return ret;
 out_put_rc:
 	put_reloc_control(rc);
+	destroy_reloc_control(rc);
 	return ret;
 }
 
@@ -5723,7 +5737,7 @@ int btrfs_recover_relocation(struct btrfs_fs_info *fs_info)
 	if (unlikely(!rc->extent_root)) {
 		btrfs_err(fs_info, "missing extent root for extent at bytenr 0");
 		ret = -EUCLEAN;
-		goto out;
+		goto out_end;
 	}
 
 	ret = reloc_chunk_start(fs_info);
@@ -5800,6 +5814,7 @@ out_unset:
 	reloc_chunk_end(fs_info);
 out_end:
 	put_reloc_control(rc);
+	destroy_reloc_control(rc);
 out:
 	free_reloc_roots(&reloc_roots);
 
