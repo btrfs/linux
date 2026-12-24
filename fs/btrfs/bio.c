@@ -643,6 +643,8 @@ static bool btrfs_submit_chunk(struct btrfs_bio *bbio, int mirror_num)
 		smap.rst_search_commit_root = true;
 	else
 		smap.rst_search_commit_root = false;
+	/* A copy for the remap tree has neither checksums nor read repair. */
+	smap.can_rebuild = !bbio->is_remap;
 
 	btrfs_bio_counter_inc_blocked(fs_info);
 	ret = btrfs_map_block(fs_info, btrfs_op(bio), logical, &map_length,

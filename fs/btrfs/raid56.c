@@ -2198,10 +2198,10 @@ static void set_rbio_raid6_extra_error(struct btrfs_raid_bio *rbio, int mirror_n
 }
 
 /*
- * the main entry point for reads from the higher layers.  This
- * is really only called when the normal read path had a failure,
- * so we assume the bio they send down corresponds to a failed part
- * of the drive.
+ * The main entry point for reads from the higher layers that need a rebuild.
+ * This is called when the normal read path had a failure or when the device of
+ * the data stripe is missing, so we assume the bio they send down corresponds
+ * to a failed part of the drive.
  */
 void raid56_parity_recover(struct bio *bio, struct btrfs_io_context *bioc,
 			   int mirror_num)

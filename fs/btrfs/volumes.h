@@ -487,6 +487,8 @@ struct btrfs_io_stripe {
 	/* Block mapping. */
 	u64 physical;
 	bool rst_search_commit_root;
+	/* A RAID56 read from a missing device can be mapped to a rebuild. */
+	bool can_rebuild;
 	/* For the endio handler. */
 	struct btrfs_io_context *bioc;
 };
