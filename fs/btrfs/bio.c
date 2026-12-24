@@ -198,16 +198,27 @@ static void btrfs_end_repair_bio(struct btrfs_bio *repair_bbio,
 		bio_reset(&repair_bbio->bio, NULL, REQ_OP_READ);
 		repair_bbio->bio.bi_iter = repair_bbio->saved_iter;
 
-		mirror = next_repair_mirror(fbio, mirror);
+		/*
+		 * The mirror that failed for the original bio is tried last,
+		 * as it may still be good for this block.
+		 */
 		if (mirror == fbio->bbio->mirror_num) {
 			btrfs_debug(fs_info, "no mirror left");
 			fbio->bbio->bio.bi_status = BLK_STS_IOERR;
 			goto done;
 		}
+		mirror = next_repair_mirror(fbio, mirror);
 
 		btrfs_submit_bbio(repair_bbio, mirror);
 		return;
 	}
+
+	/*
+	 * The original mirror is good for this block. The other mirrors are
+	 * bad, but leave them to scrub.
+	 */
+	if (mirror == fbio->bbio->mirror_num)
+		goto done;
 
 	do {
 		mirror = prev_repair_mirror(fbio, mirror);
