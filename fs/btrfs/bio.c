@@ -396,18 +396,27 @@ static void btrfs_raid56_end_io(struct bio *bio)
 {
 	struct btrfs_io_context *bioc = bio->bi_private;
 	struct btrfs_bio *bbio = btrfs_bio(bio);
+	struct btrfs_fs_info *fs_info = bioc->fs_info;
 
 	/* RAID56 endio is always handled in workqueue. */
 	ASSERT(in_task());
 
-	btrfs_bio_counter_dec(bioc->fs_info);
+	btrfs_bio_counter_dec(fs_info);
 	bbio->mirror_num = bioc->mirror_num;
-	if (bio_op(bio) == REQ_OP_READ && is_data_inode(bbio->inode))
-		btrfs_check_read_bio(bbio, NULL);
-	else
-		btrfs_bio_end_io(bbio, bbio->bio.bi_status);
-
 	btrfs_put_bioc(bioc);
+
+	if (bio_op(bio) == REQ_OP_READ && is_data_inode(bbio->inode)) {
+		/*
+		 * We are in a worker of rmw_workers. A repair may have to read
+		 * metadata for the checksum lookup, and that may need a rebuild
+		 * by another of these workers. Do not wait for that here.
+		 */
+		bio->bi_private = NULL;
+		INIT_WORK(&bbio->end_io_work, simple_end_io_work);
+		queue_work(btrfs_end_io_wq(fs_info, bio), &bbio->end_io_work);
+		return;
+	}
+	btrfs_bio_end_io(bbio, bbio->bio.bi_status);
 }
 
 static void orig_write_end_io_work(struct work_struct *work)
