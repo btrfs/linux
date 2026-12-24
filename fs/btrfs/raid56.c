@@ -1987,10 +1987,11 @@ static int recover_vertical(struct btrfs_raid_bio *rbio, int sector_nr,
 	int ret = 0;
 
 	/*
-	 * Now we just use bitmap to mark the horizontal stripes in
-	 * which we have data when doing parity scrub.
+	 * For parity scrub the bitmap marks the vertical stripes in which we
+	 * have data.  For rebuilding a read it marks the ones covered by the
+	 * bio, the others were not read from disk.
 	 */
-	if (rbio->operation == BTRFS_RBIO_PARITY_SCRUB &&
+	if (rbio->operation != BTRFS_RBIO_WRITE &&
 	    !test_bit(sector_nr, &rbio->dbitmap))
 		return 0;
 
@@ -2068,6 +2069,8 @@ out:
 	return ret;
 }
 
+static int alloc_rbio_essential_pages(struct btrfs_raid_bio *rbio);
+
 static void recover_rbio(struct btrfs_raid_bio *rbio)
 {
 	struct bio_list bio_list = BIO_EMPTY_LIST;
@@ -2080,26 +2083,30 @@ static void recover_rbio(struct btrfs_raid_bio *rbio)
 	 */
 	ASSERT(bitmap_weight(rbio->error_bitmap, rbio->nr_sectors));
 
-	/* For recovery, we need to read all sectors including P/Q. */
-	ret = alloc_rbio_pages(rbio);
+	/* For recovery, we only need to read a single vertical stripe. */
+	ret = alloc_rbio_essential_pages(rbio);
 	if (ret < 0)
 		goto out;
 
 	index_rbio_pages(rbio);
 
 	/*
-	 * Read everything that hasn't failed. However this time we will
-	 * not trust any cached sector.
+	 * Read everything that hasn't failed in the vertical stripes covered
+	 * by the bio.  However this time we will not trust any cached sector.
 	 * As we may read out some stale data but higher layer is not reading
 	 * that stale part.
 	 *
-	 * So here we always re-read everything in recovery path.
+	 * So here we always re-read these vertical stripes in recovery path.
 	 */
 	for (total_sector_nr = 0; total_sector_nr < rbio->nr_sectors;
 	     total_sector_nr++) {
 		int stripe = total_sector_nr / rbio->stripe_nsectors;
 		int sectornr = total_sector_nr % rbio->stripe_nsectors;
 		phys_addr_t *paddrs;
+
+		/* Nobody is interested in this vertical stripe. */
+		if (!test_bit(sectornr, &rbio->dbitmap))
+			continue;
 
 		/*
 		 * Skip the range which has error.  It can be a range which is
