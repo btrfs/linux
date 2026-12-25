@@ -5609,6 +5609,7 @@ static int btrfs_ioctl_get_csums(struct file *file, void __user *argp)
 	}
 
 done:
+	ret = 0;
 	args.offset = cur_offset;
 	args.length = (cur_offset < end_offset) ? end_offset - cur_offset : 0;
 	args.buf_size = buf_used;
