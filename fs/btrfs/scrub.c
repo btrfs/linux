@@ -1828,14 +1828,13 @@ static u32 stripe_length(const struct scrub_stripe *stripe)
 		   stripe->bg->start + stripe->bg->length - stripe->logical);
 }
 
-static void scrub_submit_extent_sector_read(struct scrub_stripe *stripe)
+static void scrub_submit_extent_sector_read(struct scrub_stripe *stripe, int mirror)
 {
 	struct btrfs_fs_info *fs_info = stripe->bg->fs_info;
 	struct btrfs_bio *bbio = NULL;
 	unsigned int nr_sectors = stripe_length(stripe) >> fs_info->sectorsize_bits;
 	const unsigned long has_extent = scrub_bitmap_read_has_extent(stripe);
 	u64 stripe_len = stripe->stripe_len;
-	int mirror = stripe->mirror_num;
 	int i;
 
 	/* The extra ref is dropped after all bios are submitted. */
@@ -1940,8 +1939,15 @@ static void scrub_submit_initial_read(struct scrub_ctx *sctx,
 	ASSERT(stripe->mirror_num > 0);
 	ASSERT(test_bit(SCRUB_STRIPE_FLAG_INITIALIZED, &stripe->state));
 
+	if (scrub_should_avoid_dev(sctx, stripe->dev)) {
+		int num_copies = btrfs_num_copies(fs_info, stripe->bg->start,
+						  stripe->bg->length);
+
+		mirror = calc_next_mirror(mirror, num_copies);
+	}
+
 	if (btrfs_need_stripe_tree_update(fs_info, stripe->bg->flags)) {
-		scrub_submit_extent_sector_read(stripe);
+		scrub_submit_extent_sector_read(stripe, mirror);
 		return;
 	}
 
@@ -1951,13 +1957,6 @@ static void scrub_submit_initial_read(struct scrub_ctx *sctx,
 	for (unsigned int cur = 0; cur < nr_sectors; cur++)
 		scrub_bio_add_sector(bbio, stripe, cur);
 	scrub_stripe_get_io(stripe);
-
-	if (scrub_should_avoid_dev(sctx, stripe->dev)) {
-		int num_copies = btrfs_num_copies(fs_info, stripe->bg->start,
-						  stripe->bg->length);
-
-		mirror = calc_next_mirror(mirror, num_copies);
-	}
 	btrfs_submit_bbio(bbio, mirror);
 }
 
