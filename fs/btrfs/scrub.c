@@ -2183,7 +2183,8 @@ static int scrub_raid56_cached_parity(struct scrub_ctx *sctx,
 	/* For RAID56 write there must be an @bioc allocated. */
 	ASSERT(bioc);
 	rbio = raid56_parity_alloc_scrub_rbio(&bio, bioc, scrub_dev, extent_bitmap,
-				map->stripe_len >> fs_info->sectorsize_bits);
+				map->stripe_len >> fs_info->sectorsize_bits,
+				sctx->readonly);
 	btrfs_put_bioc(bioc);
 	if (!rbio) {
 		ret = -ENOMEM;

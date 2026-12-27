@@ -36,6 +36,9 @@
  */
 #define RBIO_CACHE_READY_BIT	3
 
+/* Set for a read-only parity scrub, P/Q is checked but never written. */
+#define RBIO_READONLY_BIT	4
+
 #define RBIO_CACHE_SIZE 1024
 
 #define BTRFS_STRIPE_HASH_TABLE_BITS				11
@@ -2524,7 +2527,8 @@ static void rmw_rbio_work_locked(struct work_struct *work)
 struct btrfs_raid_bio *raid56_parity_alloc_scrub_rbio(struct bio *bio,
 				struct btrfs_io_context *bioc,
 				struct btrfs_device *scrub_dev,
-				unsigned long *dbitmap, int stripe_nsectors)
+				unsigned long *dbitmap, int stripe_nsectors,
+				bool readonly)
 {
 	struct btrfs_fs_info *fs_info = bioc->fs_info;
 	struct btrfs_raid_bio *rbio;
@@ -2540,6 +2544,8 @@ struct btrfs_raid_bio *raid56_parity_alloc_scrub_rbio(struct bio *bio,
 	 */
 	ASSERT(!bio->bi_iter.bi_size);
 	rbio->operation = BTRFS_RBIO_PARITY_SCRUB;
+	if (readonly)
+		set_bit(RBIO_READONLY_BIT, &rbio->flags);
 
 	/*
 	 * After mapping bioc with BTRFS_MAP_WRITE, parities have been sorted
@@ -2729,6 +2735,9 @@ static int finish_parity_scrub(struct btrfs_raid_bio *rbio)
 		__free_page(phys_to_page(q_paddr));
 		q_paddr = INVALID_PADDR;
 	}
+
+	if (test_bit(RBIO_READONLY_BIT, &rbio->flags))
+		goto submit_write;
 
 	/*
 	 * time to start writing.  Make bios for everything from the
