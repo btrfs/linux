@@ -204,6 +204,8 @@ struct scrub_ctx {
 
 	struct mutex            wr_lock;
 	struct btrfs_device     *wr_tgtdev;
+	/* The source device of dev-replace, only compared, never dereferenced. */
+	const struct btrfs_device *replace_srcdev;
 
 	/*
 	 * statistics
@@ -503,6 +505,7 @@ static noinline_for_stack struct scrub_ctx *scrub_setup_ctx(
 	if (is_dev_replace) {
 		WARN_ON(!fs_info->dev_replace.tgtdev);
 		sctx->wr_tgtdev = fs_info->dev_replace.tgtdev;
+		sctx->replace_srcdev = fs_info->dev_replace.srcdev;
 	}
 
 	return sctx;
@@ -1904,6 +1907,27 @@ static void scrub_submit_extent_sector_read(struct scrub_stripe *stripe)
 	}
 }
 
+/*
+ * For dev-replace, try the next mirror first if the device is missing, or if
+ * it is the source device and the user asks to avoid it.
+ */
+static bool scrub_should_avoid_dev(const struct scrub_ctx *sctx,
+				   const struct btrfs_device *dev)
+{
+	if (!sctx->is_dev_replace)
+		return false;
+	if (!dev->bdev)
+		return true;
+	/*
+	 * When replacing a P/Q stripe, the data stripes are on other devices.
+	 * Their next mirror is a rebuild, which can read from the source device.
+	 */
+	if (dev != sctx->replace_srcdev)
+		return false;
+	return sctx->fs_info->dev_replace.cont_reading_from_srcdev_mode ==
+	       BTRFS_DEV_REPLACE_ITEM_CONT_READING_FROM_SRCDEV_MODE_AVOID;
+}
+
 static void scrub_submit_initial_read(struct scrub_ctx *sctx,
 				      struct scrub_stripe *stripe)
 {
@@ -1928,14 +1952,7 @@ static void scrub_submit_initial_read(struct scrub_ctx *sctx,
 		scrub_bio_add_sector(bbio, stripe, cur);
 	scrub_stripe_get_io(stripe);
 
-	/*
-	 * For dev-replace, either user asks to avoid the source dev, or
-	 * the device is missing, we try the next mirror instead.
-	 */
-	if (sctx->is_dev_replace &&
-	    (fs_info->dev_replace.cont_reading_from_srcdev_mode ==
-	     BTRFS_DEV_REPLACE_ITEM_CONT_READING_FROM_SRCDEV_MODE_AVOID ||
-	     !stripe->dev->bdev)) {
+	if (scrub_should_avoid_dev(sctx, stripe->dev)) {
 		int num_copies = btrfs_num_copies(fs_info, stripe->bg->start,
 						  stripe->bg->length);
 
