@@ -457,7 +457,7 @@ pvr_hwrt_dataset_create(struct pvr_file *pvr_file,
 	int err, i = 0;
 
 	/* Create and fill out the kernel structure */
-	hwrt = kzalloc(sizeof(*hwrt), GFP_KERNEL);
+	hwrt = kzalloc_obj(*hwrt);
 
 	if (!hwrt)
 		return ERR_PTR(-ENOMEM);
@@ -486,6 +486,8 @@ pvr_hwrt_dataset_create(struct pvr_file *pvr_file,
 err_fini_data_structures:
 	while (--i >= 0)
 		hwrt_data_fini_fw_structure(hwrt, i);
+
+	hwrt_fini_common_fw_structure(hwrt);
 
 err_fini_kernel_structure:
 	hwrt_fini_kernel_structure(hwrt);
