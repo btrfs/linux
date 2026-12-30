@@ -256,7 +256,7 @@ static const struct fs_parameter_spec btrfs_fs_parameters[] = {
 	fsparam_flag("user_subvol_rm_allowed", Opt_user_subvol_rm_allowed),
 
 	/* Rescue options. */
-	fsparam_enum("rescue", Opt_rescue, btrfs_parameter_rescue),
+	fsparam_string("rescue", Opt_rescue),
 	/* For compatibility only, alias for "rescue=nologreplay". */
 	fsparam_flag("norecovery", Opt_norecovery),
 
@@ -590,49 +590,60 @@ static int btrfs_parse_param(struct fs_context *fc, struct fs_parameter *param)
 		if (ctx->commit_interval == 0)
 			ctx->commit_interval = BTRFS_DEFAULT_COMMIT_INTERVAL;
 		break;
-	case Opt_rescue:
-		switch (result.uint_32) {
-		case Opt_rescue_usebackuproot:
-			btrfs_set_opt(ctx->mount_opt, USEBACKUPROOT);
-			ctx->use_backup_slot = 1;
-			break;
-		case Opt_rescue_usebackup_slot_0:
-		case Opt_rescue_usebackup_slot_1:
-		case Opt_rescue_usebackup_slot_2:
-		case Opt_rescue_usebackup_slot_3:
-			btrfs_set_opt(ctx->mount_opt, USEBACKUPROOT);
-			ctx->use_backup_slot = result.uint_32 - Opt_rescue_usebackup_slot_0;
-			break;
-		case Opt_rescue_nologreplay:
-			btrfs_set_opt(ctx->mount_opt, NOLOGREPLAY);
-			break;
-		case Opt_rescue_ignorebadroots:
-			btrfs_set_opt(ctx->mount_opt, IGNOREBADROOTS);
-			break;
-		case Opt_rescue_ignoredatacsums:
-			btrfs_set_opt(ctx->mount_opt, IGNOREDATACSUMS);
-			break;
-		case Opt_rescue_ignoremetacsums:
-			btrfs_set_opt(ctx->mount_opt, IGNOREMETACSUMS);
-			break;
-		case Opt_rescue_ignoresuperflags:
-			btrfs_set_opt(ctx->mount_opt, IGNORESUPERFLAGS);
-			break;
-		case Opt_rescue_parameter_all:
-			btrfs_set_opt(ctx->mount_opt, IGNOREDATACSUMS);
-			btrfs_set_opt(ctx->mount_opt, IGNOREMETACSUMS);
-			btrfs_set_opt(ctx->mount_opt, IGNORESUPERFLAGS);
-			btrfs_set_opt(ctx->mount_opt, IGNOREBADROOTS);
-			btrfs_set_opt(ctx->mount_opt, NOLOGREPLAY);
-			btrfs_set_opt(ctx->mount_opt, USEBACKUPROOT);
-			ctx->use_backup_slot = 1;
-			break;
-		default:
-			btrfs_info(NULL, "unrecognized rescue option '%s'",
-				   param->key);
-			return -EINVAL;
+	case Opt_rescue: {
+		char *opts = param->string;
+		char *p;
+
+		while ((p = strsep(&opts, ":")) != NULL) {
+			int token;
+
+			if (!*p)
+				continue;
+			token = lookup_constant(btrfs_parameter_rescue, p, -1);
+			switch (token) {
+			case Opt_rescue_usebackuproot:
+				btrfs_set_opt(ctx->mount_opt, USEBACKUPROOT);
+				ctx->use_backup_slot = 1;
+				break;
+			case Opt_rescue_usebackup_slot_0:
+			case Opt_rescue_usebackup_slot_1:
+			case Opt_rescue_usebackup_slot_2:
+			case Opt_rescue_usebackup_slot_3:
+				btrfs_set_opt(ctx->mount_opt, USEBACKUPROOT);
+				ctx->use_backup_slot = token - Opt_rescue_usebackup_slot_0;
+				break;
+			case Opt_rescue_nologreplay:
+				btrfs_set_opt(ctx->mount_opt, NOLOGREPLAY);
+				break;
+			case Opt_rescue_ignorebadroots:
+				btrfs_set_opt(ctx->mount_opt, IGNOREBADROOTS);
+				break;
+			case Opt_rescue_ignoredatacsums:
+				btrfs_set_opt(ctx->mount_opt, IGNOREDATACSUMS);
+				break;
+			case Opt_rescue_ignoremetacsums:
+				btrfs_set_opt(ctx->mount_opt, IGNOREMETACSUMS);
+				break;
+			case Opt_rescue_ignoresuperflags:
+				btrfs_set_opt(ctx->mount_opt, IGNORESUPERFLAGS);
+				break;
+			case Opt_rescue_parameter_all:
+				btrfs_set_opt(ctx->mount_opt, IGNOREDATACSUMS);
+				btrfs_set_opt(ctx->mount_opt, IGNOREMETACSUMS);
+				btrfs_set_opt(ctx->mount_opt, IGNORESUPERFLAGS);
+				btrfs_set_opt(ctx->mount_opt, IGNOREBADROOTS);
+				btrfs_set_opt(ctx->mount_opt, NOLOGREPLAY);
+				btrfs_set_opt(ctx->mount_opt, USEBACKUPROOT);
+				ctx->use_backup_slot = 1;
+				break;
+			default:
+				btrfs_info(NULL, "unrecognized rescue option '%s'",
+					   p);
+				return -EINVAL;
+			}
 		}
 		break;
+	}
 #ifdef CONFIG_BTRFS_DEBUG
 	case Opt_fragment:
 		switch (result.uint_32) {
